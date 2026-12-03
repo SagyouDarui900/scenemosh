@@ -38,8 +38,10 @@ std::string generate_preset_js(PresetId preset, int strength, std::uint32_t seed
                                std::int64_t total_frames = 0);
 std::string generate_preset_js(const Settings& settings);
 
-// The fixed vector MV固定 writes, derived from the seed. Exposed so
-// tests can check the JS embeds the same numbers.
+// The fixed vector MV固定 used to write, derived from the seed.
+// Kept for tests and compatibility: generate_preset_js no longer
+// uses it — Fixed/DriftDelta/Shift always use the angle now (M6),
+// so a seed never changes the direction.
 void fixed_vector(std::uint32_t seed, int& out_h, int& out_v) noexcept;
 
 // Amplify factor for a strength value: 1.0 at 0, 5.0 at 100.
@@ -57,8 +59,10 @@ int random_range(int strength) noexcept;
 //   Shear: horizontal offset added to a cell in row y of a grid
 //     with `rows` rows: 0 at strength 0, about +/-rows/4 at the
 //     top/bottom rows at strength 100.
-//   Shift: horizontal offset for the whole frame, from the seed:
-//     0 at strength 0, +/-8 at strength 100.
+//   Shift: horizontal offset for the whole frame, along the angle:
+//     0 at strength 0, +/-8 at strength 100. (Kept for tests; the JS
+//     generator applies the angle itself, so shift_offset's seed
+//     input no longer affects the direction — see M6.)
 //   Delay: how many frames the MVs are delayed: 1 at strength 0,
 //     30 at strength 100. Buffer is a fixed 8-frame delay.
 //   Vibrate: sine amplitude added to MVs: 1.0 at strength 0,

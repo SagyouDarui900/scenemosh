@@ -32,7 +32,11 @@ bool layer_is_free(EDIT_SECTION* edit, int layer, int start_frame,
         const OBJECT_LAYER_FRAME lf = edit->get_object_layer_frame(object);
         if (lf.start > end_frame) return true;
         if (lf.end >= start_frame) return false; // overlaps our range
-        if (lf.end < frame) return true;          // host disagrees; give up
+        // M8: the host returned a span ending before the frame we
+        // asked for, so whether [start, end] is free cannot be
+        // judged. Fail safe (not free): the placer then tries the
+        // next layer instead of overlapping an existing object.
+        if (lf.end < frame) return false;
         frame = lf.end + 1;
     }
     return false;

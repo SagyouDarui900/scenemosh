@@ -4,6 +4,8 @@
 
 #include <windows.h>
 
+#include <cctype>
+#include <fstream>
 #include <thread>
 
 #include "cache_index.hpp"
@@ -27,6 +29,9 @@ void init_context(HOST_APP_TABLE* host) {
 
 void shutdown_context() {
     Context& ctx = context();
+    // M4: mark shutdown first, so a detached ensure thread drops its
+    // jobs instead of creating a new Generator after this reset.
+    ctx.shutting_down.store(true);
     {
         std::lock_guard<std::mutex> lock(ctx.mutex);
         ctx.generator.reset(); // joins the worker thread
@@ -128,6 +133,15 @@ void cancel_generator() {
 
 bool submit_to_generator(Job job) {
     Context& ctx = context();
+    if (ctx.shutting_down.load()) {
+        if (job.finished) {
+            JobResult result;
+            result.cancelled = true;
+            result.error = "plugin is shutting down";
+            job.finished(result);
+        }
+        return false;
+    }
     std::lock_guard<std::mutex> lock(ctx.mutex);
     if (!ctx.tools.has_value()) {
         log_error(&sdk_logger(), "FFglitch tools are not ready yet");
@@ -143,27 +157,58 @@ bool submit_to_generator(Job job) {
 
 void ensure_tools_and_submit(Job job, std::filesystem::path tools_dir) {
     Context& ctx = context();
+    if (ctx.shutting_down.load()) {
+        if (job.finished) {
+            JobResult result;
+            result.cancelled = true;
+            result.error = "plugin is shutting down";
+            job.finished(result);
+        }
+        return;
+    }
     // A new submission supersedes an earlier cancel.
     ctx.cancel_pending.store(false);
+    enum class SubmitOutcome { Submitted, Queued, ShutdownDrop, StartEnsure };
+    SubmitOutcome outcome = SubmitOutcome::StartEnsure;
     {
         std::lock_guard<std::mutex> lock(ctx.mutex);
         if (ctx.tools.has_value()) {
-            if (ctx.generator == nullptr) {
-                ctx.generator =
-                    std::make_unique<Generator>(*ctx.tools, &sdk_logger());
+            // M4: shutdown may have begun since the entry check;
+            // never create or use a Generator after that.
+            if (ctx.shutting_down.load()) {
+                outcome = SubmitOutcome::ShutdownDrop;
+            } else {
+                if (ctx.generator == nullptr) {
+                    ctx.generator =
+                        std::make_unique<Generator>(*ctx.tools, &sdk_logger());
+                }
+                ctx.generator->submit(std::move(job));
+                outcome = SubmitOutcome::Submitted;
             }
-            ctx.generator->submit(std::move(job));
-            return;
-        }
-        if (ctx.ensuring_tools.load()) {
+        } else if (ctx.ensuring_tools.load()) {
             // A download is already running: queue behind it instead
             // of dropping the job. (The old code logged "job ignored"
             // here, so the job's finished callback never fired and a
             // caller counting on it would wait forever.)
             ctx.queued_jobs.push_back(std::move(job));
-            return;
+            outcome = SubmitOutcome::Queued;
+        } else {
+            ctx.ensuring_tools.store(true);
         }
-        ctx.ensuring_tools.store(true);
+    }
+    if (outcome == SubmitOutcome::Submitted ||
+        outcome == SubmitOutcome::Queued) {
+        return;
+    }
+    if (outcome == SubmitOutcome::ShutdownDrop) {
+        // Finished callbacks must not run while ctx.mutex is held.
+        if (job.finished) {
+            JobResult result;
+            result.cancelled = true;
+            result.error = "plugin is shutting down";
+            job.finished(result);
+        }
+        return;
     }
 
     std::thread([job = std::move(job), tools_dir = std::move(tools_dir)]() mutable {
@@ -181,15 +226,19 @@ void ensure_tools_and_submit(Job job, std::filesystem::path tools_dir) {
         auto drop_queued = [&](bool cancelled, const std::string& error) {
             std::vector<Job> queued;
             {
+                // M3: swap the queue and clear ensuring_tools in the
+                // same lock. Clearing it outside the lock used to let
+                // another thread queue a job in between, which nobody
+                // then processed.
                 std::lock_guard<std::mutex> lock(ctx.mutex);
                 queued.swap(ctx.queued_jobs);
+                ctx.ensuring_tools.store(false);
             }
             for (Job& q : queued) drop_job(q, cancelled, error);
         };
         if (ctx.cancel_pending.load()) {
             drop_job(job, true, "cancelled before start");
             drop_queued(true, "cancelled before start");
-            ctx.ensuring_tools.store(false);
             return;
         }
         const bool ok = ensure_ffglitch(tools_dir, &sdk_logger());
@@ -198,7 +247,6 @@ void ensure_tools_and_submit(Job job, std::filesystem::path tools_dir) {
                       "FFglitch download failed; see the log above");
             drop_job(job, false, "FFglitch download failed");
             drop_queued(false, "FFglitch download failed");
-            ctx.ensuring_tools.store(false);
             return;
         }
         const std::optional<FFglitchPaths> tools = find_ffglitch(tools_dir);
@@ -206,7 +254,6 @@ void ensure_tools_and_submit(Job job, std::filesystem::path tools_dir) {
             log_error(&sdk_logger(), "FFglitch tools not found after download");
             drop_job(job, false, "FFglitch tools not found after download");
             drop_queued(false, "FFglitch tools not found after download");
-            ctx.ensuring_tools.store(false);
             return;
         }
         std::vector<Job> queued;
@@ -217,12 +264,21 @@ void ensure_tools_and_submit(Job job, std::filesystem::path tools_dir) {
                 detect_tool_version(tools->ffgac).value_or("unknown");
             ctx.ffedit_version =
                 detect_tool_version(tools->ffedit).value_or("unknown");
-            if (ctx.generator == nullptr) {
+            // M4: never create a Generator after shutdown began.
+            if (!ctx.shutting_down.load() && ctx.generator == nullptr) {
                 ctx.generator =
                     std::make_unique<Generator>(*ctx.tools, &sdk_logger());
             }
             queued.swap(ctx.queued_jobs);
             ctx.ensuring_tools.store(false);
+        }
+        // M4: shutdown may have begun while the tools were being
+        // prepared; drop the jobs instead of submitting them to a
+        // Generator nobody will join.
+        if (ctx.shutting_down.load() || ctx.generator == nullptr) {
+            drop_job(job, true, "plugin is shutting down");
+            for (Job& q : queued) drop_job(q, true, "plugin is shutting down");
+            return;
         }
         if (ctx.cancel_pending.load()) {
             drop_job(job, true, "cancelled before start");
@@ -235,35 +291,130 @@ void ensure_tools_and_submit(Job job, std::filesystem::path tools_dir) {
 }
 
 ClearCacheResult clear_all_cache() {
+    Context& ctx = context();
+    ClearCacheResult res;
+    {
+        // L17: never sweep files a running job is writing (.part) or
+        // about to reuse (cache-hit reads). The panel reports this
+        // as "skipped because a generation is running".
+        std::lock_guard<std::mutex> lock(ctx.mutex);
+        if (ctx.generator != nullptr && ctx.generator->busy()) {
+            res.busy = true;
+            log_warning(&sdk_logger(),
+                        "cache clear skipped: a generation is running");
+            return res;
+        }
+    }
+    // M7: files the panel placed on the timeline are never deleted
+    // here, even when nothing on the timeline references them by
+    // alias any more.
+    const std::unordered_set<std::string> placed = placed_file_set();
     std::vector<std::filesystem::path> dirs = {default_cache_dir()};
     const std::filesystem::path proj_cache = resolve_cache_dir({});
     if (proj_cache != dirs.front()) {
         dirs.push_back(proj_cache);
     }
-    ClearCacheResult res;
-    std::error_code ec;
     for (const auto& dir : dirs) {
+        std::error_code ec;
         if (!std::filesystem::exists(dir, ec)) continue;
         for (const auto& item : std::filesystem::directory_iterator(dir, ec)) {
             const std::filesystem::path p = item.path();
             if (p.extension() == L".mp4" || p.extension() == L".part" ||
                 p.stem().extension() == L".part") {
-                if (std::filesystem::remove(p, ec)) {
+                if (placed.count(placed_file_key(p)) != 0) {
+                    ++res.kept;
+                    continue;
+                }
+                // L13: a fresh error_code per file; reusing one across
+                // iterations mis-counted "locked" files when an
+                // earlier error survived a later success.
+                std::error_code rec;
+                if (std::filesystem::remove(p, rec)) {
                     ++res.removed;
-                } else if (ec) {
+                } else if (rec) {
                     ++res.locked;
                 }
             }
         }
     }
     if (res.locked > 0) {
-        log_warning(&sdk_logger(), format_string("cache cleared: %zu file(s) removed (%zu file(s) in use by AviUtl2)",
-                                                 res.removed, res.locked));
+        log_warning(&sdk_logger(), format_string("cache cleared: %zu file(s) removed (%zu file(s) in use by AviUtl2, %zu placed file(s) kept)",
+                                                 res.removed, res.locked, res.kept));
     } else {
-        log_info(&sdk_logger(), format_string("cache cleared: %zu file(s) removed",
-                                              res.removed));
+        log_info(&sdk_logger(), format_string("cache cleared: %zu file(s) removed (%zu placed file(s) kept)",
+                                              res.removed, res.kept));
     }
     return res;
+}
+
+void refresh_tool_versions_once() {
+    Context& ctx = context();
+    std::optional<FFglitchPaths> tools;
+    {
+        std::lock_guard<std::mutex> lock(ctx.mutex);
+        if (ctx.version_detection_attempted) return;
+        tools = ctx.tools;
+        if (!tools.has_value()) {
+            // No generation has run yet this session (e.g. the
+            // project was just reopened): the tools on disk are
+            // enough to detect the versions from.
+            tools = find_ffglitch(default_tools_dir());
+        }
+        if (!tools.has_value()) return; // nothing to detect from yet
+        ctx.version_detection_attempted = true;
+    }
+    // Detect without the mutex held: each call spawns a process
+    // (up to 5 s). This runs at most once per session.
+    const std::string ffgac =
+        detect_tool_version(tools->ffgac).value_or("unknown");
+    const std::string ffedit =
+        detect_tool_version(tools->ffedit).value_or("unknown");
+    {
+        std::lock_guard<std::mutex> lock(ctx.mutex);
+        if (!ctx.tools.has_value()) ctx.tools = tools;
+        ctx.ffgac_version = ffgac;
+        ctx.ffedit_version = ffedit;
+    }
+}
+
+std::filesystem::path placed_files_path() {
+    return app_data_dir() / L"scenemosh" / L"placed_files.txt";
+}
+
+std::string placed_file_key(const std::filesystem::path& file) {
+    std::error_code ec;
+    std::filesystem::path abs = std::filesystem::absolute(file, ec);
+    if (ec) abs = file;
+    std::string key = abs.lexically_normal().string();
+#ifdef _WIN32
+    for (char& c : key) {
+        c = static_cast<char>(
+            std::tolower(static_cast<unsigned char>(c)));
+    }
+#endif
+    return key;
+}
+
+void record_placed_file(const std::filesystem::path& file) {
+    const std::string key = placed_file_key(file);
+    if (key.empty()) return;
+    if (placed_file_set().count(key) != 0) return;
+    const std::filesystem::path path = placed_files_path();
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    std::ofstream out(path, std::ios::app);
+    if (out) out << key << '\n';
+}
+
+std::unordered_set<std::string> placed_file_set() {
+    std::unordered_set<std::string> out;
+    std::ifstream in(placed_files_path());
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (!line.empty()) out.insert(line);
+    }
+    return out;
 }
 
 void remember_rejected_layer(int layer) {

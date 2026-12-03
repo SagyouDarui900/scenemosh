@@ -58,24 +58,9 @@ bool is_hex16(const std::string& s) {
     return true;
 }
 
-// Split "a-b-c" on '-'. Returns false when there are not exactly the
-// expected number of parts.
-bool split_dashes(const std::string& s, std::vector<std::string>& out) {
-    out.clear();
-    std::size_t start = 0;
-    while (true) {
-        const std::size_t pos = s.find('-', start);
-        if (pos == std::string::npos) {
-            out.push_back(s.substr(start));
-            break;
-        }
-        out.push_back(s.substr(start, pos - start));
-        start = pos + 1;
-    }
-    return true;
-}
-
 } // namespace
+
+// (split_dashes was removed here: it had no callers — L5.)
 
 namespace {
 
@@ -207,20 +192,13 @@ std::uint64_t CacheIndex::total_size_bytes() const {
 std::vector<CacheEntry> CacheIndex::orphans(const std::vector<std::string>& live_uids) const {
     const std::set<std::string> live(live_uids.begin(), live_uids.end());
     const std::vector<CacheEntry> all = list();
-    std::set<std::string> live_src_keys;
-    for (const CacheEntry& e : all) {
-        if (e.is_src && live.count(e.uid) != 0) {
-            live_src_keys.insert(e.uid + "-" + e.src_hash);
-        }
-    }
     std::vector<CacheEntry> out;
     for (const CacheEntry& e : all) {
+        // Only the uid decides (H3-a): a live uid's files are never
+        // orphans, even when the .src file is missing. A missing .src
+        // is not proof that the glitch file is unused — deleting it
+        // would destroy a file the timeline still references.
         if (live.count(e.uid) == 0) {
-            out.push_back(e);
-            continue;
-        }
-        if (!e.is_src &&
-            live_src_keys.count(e.uid + "-" + e.src_hash) == 0) {
             out.push_back(e);
         }
     }

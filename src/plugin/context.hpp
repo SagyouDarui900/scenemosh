@@ -19,6 +19,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "sdk.hpp"
@@ -45,6 +46,10 @@ struct Context {
     // Generator detected for the job that wrote the cache.
     std::string ffgac_version = "unknown";
     std::string ffedit_version = "unknown";
+    // True once refresh_tool_versions_once() has tried to detect the
+    // versions (guarded by mutex). It runs at most once per session,
+    // so a render thread never spawns a detector process per frame.
+    bool version_detection_attempted = false;
     // Layers where a "フレームバッファ" object was found during this
     // session; generation for them is refused without re-scanning.
     std::set<int> rejected_layers;
@@ -59,6 +64,11 @@ struct Context {
     // new job is submitted from the UI thread, so a cancel only
     // applies to jobs submitted before it.
     std::atomic<bool> cancel_pending{false};
+    // Set by shutdown_context(); a detached ensure thread that finds
+    // it set drops its jobs instead of creating a new Generator
+    // after shutdown (M4: an unjoined worker using a dead EDIT_HANDLE
+    // would crash at DLL unload).
+    std::atomic<bool> shutting_down{false};
 
     // Full path to the loaded .aup2 project file, or empty if unsaved.
     std::wstring project_path;
@@ -105,13 +115,39 @@ void cancel_generator();
 // thread never blocks on a ~40MB download.
 void ensure_tools_and_submit(Job job, std::filesystem::path tools_dir);
 
-// Delete every file in the default and project cache folders.
-// Returns the number of removed files and locked files (in use by AviUtl2).
+// Delete every file in the default and project cache folders,
+// except files recorded as placed on the timeline (see
+// record_placed_file) and except while a generation is running.
+// Returns the number of removed files and locked files (in use by
+// AviUtl2). busy is true when the clear was skipped because a
+// generation is running (L17).
 struct ClearCacheResult {
     std::size_t removed = 0;
     std::size_t locked = 0;
+    std::size_t kept = 0; // placed files that were not deleted (M7)
+    bool busy = false;
 };
 ClearCacheResult clear_all_cache();
+
+// Detect the FFglitch tool versions once per session when they are
+// still "unknown" (H2): after reopening a project, the tools on disk
+// are found and their versions stored, so the cache file names the
+// render thread rebuilds match the ones generation wrote. Runs at
+// most once; a later call returns immediately.
+void refresh_tool_versions_once();
+
+// Placed-file registry (H3-b): every file the panel places on the
+// timeline is appended to <app data>\scenemosh\placed_files.txt.
+// The "delete unused cache" sweep treats a listed file as in use,
+// so a placed clip's source survives even when the host's object
+// alias does not name the file. Stale entries only keep a file that
+// would otherwise be deleted; they never delete anything.
+std::filesystem::path placed_files_path();
+// Normalized key of one placed file (absolute, case-insensitive on
+// Windows), for set membership tests.
+std::string placed_file_key(const std::filesystem::path& file);
+void record_placed_file(const std::filesystem::path& file);
+std::unordered_set<std::string> placed_file_set();
 
 // Remember that this layer contained a framebuffer object.
 void remember_rejected_layer(int layer);

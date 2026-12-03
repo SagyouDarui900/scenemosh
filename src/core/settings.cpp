@@ -149,8 +149,10 @@ bool Settings::normalize() {
         angle = 0;
     }
     crf = std::clamp(crf, 0, 51);
-    width = std::max(width, 1);
-    height = std::max(height, 1);
+    // Upper bound as well as the lower bound (M10): a corrupt size
+    // must not ask the encoder or a provider for a gigantic buffer.
+    width = std::clamp(width, 1, kMaxFrameDimension);
+    height = std::clamp(height, 1, kMaxFrameDimension);
     if (fps_num < 1) fps_num = 1;
     if (fps_den < 1) fps_den = 1;
     if (ffmpeg_preset.empty()) ffmpeg_preset = "fast";
@@ -162,7 +164,10 @@ std::vector<std::string> Settings::validate() const {
     if (!uid_is_safe(uid)) errors.emplace_back("uid is empty or unsafe for file names");
     if (cache_dir.empty()) errors.emplace_back("cache_dir is empty");
     if (interval.empty()) errors.emplace_back("interval is empty");
-    if (width < 1 || height < 1) errors.emplace_back("width/height must be >= 1");
+    if (width < 1 || width > kMaxFrameDimension ||
+        height < 1 || height > kMaxFrameDimension) {
+        errors.emplace_back("width/height must be 1..16384");
+    }
     if (fps_num < 1 || fps_den < 1) errors.emplace_back("fps numerator/denominator must be >= 1");
     if (strength < 0 || strength > 100) errors.emplace_back("strength must be 0..100");
     if (crf < 0 || crf > 51) errors.emplace_back("crf must be 0..51");

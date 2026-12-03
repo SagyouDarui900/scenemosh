@@ -1,6 +1,6 @@
 // panel.cpp — see panel.hpp.
 //
-// Layout (client area 420x700 in 96-DPI design units, all controls
+// Layout (client area 420x704 in 96-DPI design units, all controls
 // created in WM_CREATE; design doc section 22 for the UX fixes):
 //   手順の見出し (1 検出 → 2 生成 → 3 配置)
 //   [1. 検出する範囲] 対象レイヤー / 繋ぎ目前 / 繋ぎ目後 /
@@ -15,7 +15,7 @@
 //   検出結果の一覧 (multi-select list box) / ステータス表示
 //
 // The segment mode (design doc section 26) is chosen with two radio
-// buttons in group 1 and saved to <app data>\scenemosh\
+// buttons in group 1 and saved to <app data>/scenemosh/
 // panel_settings.txt, so it survives closing and reopening the panel
 // (and restarting the host). Switching the mode alone does not
 // rebuild the segment list: the next [1. カット点を検出] rebuilds
@@ -42,6 +42,7 @@
 
 #include <commctrl.h>
 
+#include <cstring>
 #include <fstream>
 #include <mutex>
 #include <string>
@@ -189,8 +190,15 @@ int dpi_for_window(HWND hwnd) {
         looked_up = true;
         HMODULE user32 = GetModuleHandleW(L"user32.dll");
         if (user32 != nullptr) {
-            fn = reinterpret_cast<GetDpiForWindowFn>(
-                GetProcAddress(user32, "GetDpiForWindow"));
+            FARPROC proc = GetProcAddress(user32, "GetDpiForWindow");
+            if (proc != nullptr) {
+                // FARPROC -> function pointer via memcpy: a direct
+                // reinterpret_cast trips -Wcast-function-type on
+                // MinGW (L15). MSVC accepts the direct cast.
+                static_assert(sizeof(fn) == sizeof(proc),
+                              "pointer size mismatch");
+                std::memcpy(&fn, &proc, sizeof(fn));
+            }
         }
     }
     if (fn != nullptr) {
@@ -210,6 +218,10 @@ int dpi_for_window(HWND hwnd) {
 int scale_px(int v) { return MulDiv(v, g_dpi, 96); }
 
 HFONT make_ui_font(int dpi) {
+    // L7: reset the stock flag on every call. It used to stay true
+    // after a fallback, so a later real font was never freed in
+    // WM_DESTROY (GDI leak when the panel was recreated).
+    g_font_is_stock = false;
     HFONT font = CreateFontW(-MulDiv(9, dpi, 72), 0, 0, 0, FW_NORMAL, FALSE,
                              FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                              CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
@@ -224,7 +236,12 @@ HFONT make_ui_font(int dpi) {
 int control_int(HWND parent, int id, int fallback) {
     BOOL ok = FALSE;
     const UINT v = GetDlgItemInt(parent, id, &ok, FALSE);
-    return ok ? static_cast<int>(v) : fallback;
+    if (!ok) return fallback;
+    // L18: GetDlgItemInt returns an unsigned value; clamping here
+    // keeps a huge input from wrapping negative when cast to int
+    // (seed/angle/layer would otherwise go wrong).
+    if (v > 1000000u) return 1000000;
+    return static_cast<int>(v);
 }
 
 bool control_checked(HWND parent, int id) {
@@ -271,7 +288,7 @@ std::wstring entry_line(const SegmentEntry& entry, int index) {
                          status_text(entry.status));
 }
 
-// The segment mode is saved in <app data>\scenemosh\
+// The segment mode is saved in <app data>/scenemosh/
 // panel_settings.txt, the same app-data folder the cache and the
 // FFglitch tools already use (context.cpp: app_data_dir). The panel
 // has no other saved settings; the other inputs keep their initial
@@ -450,11 +467,18 @@ void update_angle_control_visibility(HWND parent) {
 
 // Resolve ffmpeg.exe for the panel export step: the text in the
 // ffmpeg path edit wins when set, otherwise the bare name so
-// Windows searches PATH. ffmpeg.exe is never bundled.
+// Windows searches PATH. ffmpeg.exe is never bundled. A folder is
+// accepted too (ffmpeg.exe is appended), like the media object's
+// resolve_ffmpeg_exe() (L12).
 std::filesystem::path panel_ffmpeg_exe(HWND parent) {
     const std::wstring text = control_text(parent, kIdFfmpegEdit);
     if (text.empty()) return std::filesystem::path(L"ffmpeg.exe");
-    return std::filesystem::path(text);
+    std::filesystem::path p(text);
+    std::error_code ec;
+    if (std::filesystem::is_directory(p, ec)) {
+        return p / L"ffmpeg.exe";
+    }
+    return p;
 }
 
 // Find an already-generated cache file for this entry, if any.
@@ -467,16 +491,27 @@ bool find_generated_cache(const SegmentEntry& entry, const EDIT_INFO& info,
         entry, panel_preset_index(parent), control_int(parent, kIdStrengthEdit, 50),
         static_cast<std::uint32_t>(control_int(parent, kIdSeedEdit, 0)),
         control_int(parent, kIdAngleEdit, 0), info, export_mp4);
+    // H2: detect the tool versions once when still "unknown", so a
+    // reopened project's cache is found. M5: read the version
+    // strings under the mutex (the ensure thread writes them).
+    refresh_tool_versions_once();
     Context& ctx = context();
+    std::string ffgac_version;
+    std::string ffedit_version;
+    {
+        std::lock_guard<std::mutex> lock(ctx.mutex);
+        ffgac_version = ctx.ffgac_version;
+        ffedit_version = ctx.ffedit_version;
+    }
     const std::string src_hash =
-        compute_src_hash(settings, ctx.ffgac_version);
+        compute_src_hash(settings, ffgac_version);
     CacheIndex index(settings.cache_dir);
     std::error_code ec;
     if (export_mp4) {
         for (int gen = 0; gen < kMaxGeneration; ++gen) {
             const std::filesystem::path p = index.export_path(
                 settings.uid, src_hash,
-                compute_glitch_hash(settings, ctx.ffedit_version, gen));
+                compute_glitch_hash(settings, ffedit_version, gen));
             if (std::filesystem::exists(p, ec)) {
                 out_path = p;
                 return true;
@@ -486,7 +521,7 @@ bool find_generated_cache(const SegmentEntry& entry, const EDIT_INFO& info,
     for (int gen = 0; gen < kMaxGeneration; ++gen) {
         const std::filesystem::path p = index.glitch_path(
             settings.uid, src_hash,
-            compute_glitch_hash(settings, ctx.ffedit_version, gen), gen);
+            compute_glitch_hash(settings, ffedit_version, gen), gen);
         if (std::filesystem::exists(p, ec)) {
             out_path = p;
             return true;
@@ -583,6 +618,15 @@ void place_entries(HWND parent, const std::vector<int>& indices,
     place_media_files(ctx.edit, requests, outcomes);
     int placed = 0;
     std::string first_error;
+    // H3-b: record every file placed on the timeline, so the
+    // "delete unused cache" sweep can never remove a placed clip's
+    // source file — even when the host's object alias does not name
+    // the file (the SDK does not guarantee it does).
+    for (std::size_t i = 0; i < outcomes.size() && i < requests.size(); ++i) {
+        if (outcomes[i].ok) {
+            record_placed_file(requests[i].file);
+        }
+    }
     {
         std::lock_guard<std::mutex> lock(g_state.mutex);
         for (std::size_t i = 0; i < outcomes.size(); ++i) {
@@ -727,6 +771,40 @@ void on_progress(HWND parent, WPARAM wparam) {
     set_progress_bar(parent, pct);
 }
 
+// Framebuffer check for the panel (M1): layer_has_framebuffer
+// takes an EDIT_SECTION*, which the panel only gets inside a
+// read-section callback, so this wraps it for EDIT_HANDLE*.
+struct FramebufferCheckParam {
+    int layer = 0;
+    int start_frame = 0;
+    int end_frame = 0;
+    bool found = false;
+};
+
+void framebuffer_check_callback(void* param, EDIT_SECTION* edit) {
+    auto* p = static_cast<FramebufferCheckParam*>(param);
+    p->found = layer_has_framebuffer(edit, p->layer, p->start_frame,
+                                     p->end_frame);
+}
+
+// True when the layer holds a framebuffer object in the range.
+// False when none was found — and also when the read lock could not
+// be taken, in which case a warning is logged and the caller decides
+// (the media object path refuses only on a positive find, and the
+// panel follows the same rule).
+bool panel_layer_has_framebuffer(EDIT_HANDLE* edit, int layer,
+                                 int start_frame, int end_frame) {
+    if (edit == nullptr) return false;
+    FramebufferCheckParam param{layer, start_frame, end_frame, false};
+    if (!edit->call_read_section_param(&param, &framebuffer_check_callback)) {
+        log_warning(&sdk_logger(),
+                    "panel: could not lock the edit section for the "
+                    "framebuffer check; generating without it");
+        return false;
+    }
+    return param.found;
+}
+
 void on_generate(HWND parent) {
     Context& ctx = context();
     if (ctx.edit == nullptr) {
@@ -762,6 +840,7 @@ void on_generate(HWND parent) {
         target_layer = g_state.target_layer;
     }
     int submitted = 0;
+    int rejected = 0;
     for (const int idx : indices) {
         SegmentEntry entry_copy;
         {
@@ -776,6 +855,34 @@ void on_generate(HWND parent) {
         const Settings settings =
             build_panel_settings(entry_copy, preset_index, strength, seed, angle,
                                  info, export_mp4);
+        // M1: refuse generation when the target layer holds a
+        // framebuffer object (rendering it can crash the host,
+        // DESIGN.md 14). The media object checks this before
+        // generating; the panel only relied on the cut scan, which
+        // runs before a framebuffer object can be added to the
+        // layer. A rejected layer stays rejected for the session.
+        if (is_rejected_layer(target_layer) ||
+            panel_layer_has_framebuffer(
+                ctx.edit, target_layer,
+                static_cast<int>(settings.interval.start_frame),
+                static_cast<int>(settings.interval.end_frame))) {
+            remember_rejected_layer(target_layer);
+            {
+                std::lock_guard<std::mutex> lock(g_state.mutex);
+                SegmentEntry& entry =
+                    g_state.entries[static_cast<std::size_t>(idx)];
+                entry.status = SegmentStatus::Failed;
+                entry.error =
+                    "layer contains a framebuffer object; generation refused";
+                entry.stage = "encode";
+            }
+            ++rejected;
+            log_error(&sdk_logger(),
+                      format_string("panel generation: layer %d contains a "
+                                    "framebuffer object; generation refused",
+                                    target_layer + 1));
+            continue;
+        }
         const std::int64_t count = settings.interval.frame_count();
         auto provider = std::make_shared<LayerSourceReader>(
             ctx.edit, target_layer, settings.interval.start_frame, count,
@@ -856,7 +963,12 @@ void on_generate(HWND parent) {
     }
     refresh_list(parent);
     if (submitted == 0) {
-        set_status(parent, L"生成できませんでした。");
+        if (rejected > 0) {
+            set_status(parent,
+                       L"対象レイヤーにフレームバッファがあるため、生成できません。");
+        } else {
+            set_status(parent, L"生成できませんでした。");
+        }
         return;
     }
     set_generating_ui(parent, true);
@@ -875,18 +987,23 @@ void on_place(HWND parent) {
 
 void on_clear_cache(HWND parent) {
     const ClearCacheResult res = clear_all_cache();
-    if (res.locked > 0) {
-        const std::wstring msg =
-            L"キャッシュを削除しました（" + std::to_wstring(res.removed) +
-            L"件削除、" + std::to_wstring(res.locked) +
-            L"件はAviUtl2で使用中のため保持）。";
-        set_status(parent, msg);
-    } else {
-        const std::wstring msg =
-            L"キャッシュを削除しました（" + std::to_wstring(res.removed) +
-            L"件削除）。";
-        set_status(parent, msg);
+    if (res.busy) {
+        set_status(parent,
+                   L"生成中のためキャッシュクリアを中止しました。生成が終わってから再度実行してください。");
+        return;
     }
+    std::wstring msg = L"キャッシュを削除しました（" +
+        std::to_wstring(res.removed) + L"件削除";
+    if (res.kept > 0) {
+        msg += L"、配置済みクリップの参照先 " + std::to_wstring(res.kept) +
+               L"件は保持";
+    }
+    if (res.locked > 0) {
+        msg += L"、" + std::to_wstring(res.locked) +
+               L"件はAviUtl2で使用中のため保持";
+    }
+    msg += L"）。";
+    set_status(parent, msg);
 }
 
 void on_job_done(HWND parent, WPARAM wparam) {
@@ -987,9 +1104,9 @@ HWND make_control(HWND parent, const wchar_t* cls, const wchar_t* text,
 
 void build_controls(HWND hwnd) {
     // Font and DPI first: every coordinate below is a 96-DPI design
-    // unit and is scaled with S(). The panel is 540 wide and 670
+    // unit and is scaled with S(). The panel is 420 wide and 704
     // high; every control stops 12 units short of the right edge
-    // (right edge at x=528). Widths are the text length at 9pt
+    // (right edge at x=408). Widths are the text length at 9pt
     // (12px per full-width character) plus padding; see the header
     // comment and DESIGN.md section 18. Groups are BS_GROUPBOX
     // frames with numbered titles (design doc section 22, P1/P7);

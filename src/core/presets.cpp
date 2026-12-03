@@ -204,14 +204,14 @@ std::string generate_preset_js(PresetId preset, int strength, std::uint32_t seed
         break;
     }
     case PresetId::Fixed: {
-        int fh = 0, fv = 0;
-        if (a == 0 && seed != 0) {
-            fixed_vector(seed, fh, fv);
-        } else {
-            const double mag = (static_cast<double>(s) * 24.0 / 100.0);
-            fh = static_cast<int>(std::round(mag * cos_a));
-            fv = static_cast<int>(std::round(mag * sin_a));
-        }
+        // Angle always wins (M6): 0 degrees means "right", never
+        // "follow the seed". The seed only feeds mulberry32() for the
+        // presets that use rng(); Fixed ignores it. Strength is the
+        // magnitude (0..24 px), so the README's "strength = movement"
+        // holds again (L4).
+        const double mag = (static_cast<double>(s) * 24.0 / 100.0);
+        const int fh = static_cast<int>(std::round(mag * cos_a));
+        const int fv = static_cast<int>(std::round(mag * sin_a));
         js << "  var fh = " << fh << ";\n";
         js << "  var fv = " << fv << ";\n";
         js << "  walk_mvs(mvs, function (mv) { return [fh, fv]; });\n";
@@ -230,9 +230,13 @@ std::string generate_preset_js(PresetId preset, int strength, std::uint32_t seed
         // Classic datamosh:
         // In cut-centred mode (cut_offset > 0), pass through all frames BEFORE
         // the cut so the lead-in is clean and unglitched, while updating saved_grid.
-        // At the cut (frame_index >= cut_offset), reuse the cut-point motion vectors
-        // so the previous scene smears forward into the next scene.
-        // When cut_offset <= 0 (object mode or cut at very start), hold based on strength.
+        // saved_grid is overwritten on every pre-cut frame, so the grid that
+        // survives is the one from the frame just before the cut (cut-1),
+        // not the first frame (L2; see DESIGN.md 20.2).
+        // At the cut (frame_index >= cut_offset), reuse that grid so the
+        // previous scene smears forward into the next scene.
+        // When cut_offset <= 0 (object mode or cut at very start), hold based on strength:
+        // the saved grid is likewise the last frame of the hold period.
         if (cut_offset > 0) {
             js << "  var cut = " << cut_offset << ";\n"
                   "  if (frame_index < cut) {\n"
@@ -265,14 +269,10 @@ std::string generate_preset_js(PresetId preset, int strength, std::uint32_t seed
     }
     case PresetId::DriftDelta: {
         // mv_delta only: add a small per-frame drift that accumulates,
-        // so motion slowly slides in one direction.
-        int dh = 0, dv = 0;
-        if (a == 0 && seed != 0) {
-            fixed_vector(seed, dh, dv);
-        } else {
-            dh = static_cast<int>(std::round(16.0 * cos_a));
-            dv = static_cast<int>(std::round(16.0 * sin_a));
-        }
+        // so motion slowly slides in one direction. The direction
+        // always comes from the angle (M6): 0 degrees is right.
+        const int dh = static_cast<int>(std::round(16.0 * cos_a));
+        const int dv = static_cast<int>(std::round(16.0 * sin_a));
         const double step = 0.05 + static_cast<double>(s) / 100.0 * 0.45;
         js << "  drift_h += (" << dh << " * " << fmt3(step) << ");\n";
         js << "  drift_v += (" << dv << " * " << fmt3(step) << ");\n";
@@ -310,11 +310,13 @@ std::string generate_preset_js(PresetId preset, int strength, std::uint32_t seed
         break;
     }
     case PresetId::Shift: {
-        // Constant offset for the whole frame along the angle.
-        const int sh = (a == 0 && seed != 0) ? shift_offset(seed, s)
-                                              : (s * 8 / 100);
-        const int sh_h = (a == 0 && seed != 0) ? sh : static_cast<int>(std::round(sh * cos_a));
-        const int sh_v = (a == 0 && seed != 0) ? 0 : static_cast<int>(std::round(sh * sin_a));
+        // Constant offset for the whole frame along the angle (M6:
+        // the angle always wins; 0 degrees is right, and the seed
+        // no longer picks the direction). Magnitude is strength/100
+        // of 8 px.
+        const int sh = (s * 8 / 100);
+        const int sh_h = static_cast<int>(std::round(sh * cos_a));
+        const int sh_v = static_cast<int>(std::round(sh * sin_a));
         js << "  var shdh = " << sh_h << ";\n"
               "  var shdv = " << sh_v << ";\n"
               "  walk_mvs(mvs, function (mv) {\n"
@@ -480,6 +482,9 @@ std::string generate_preset_js(PresetId preset, int strength, std::uint32_t seed
     case PresetId::Gravity: {
         // Detect blocks with motion and apply gravity acceleration along the angle
         // (default downwards when a==0) that accumulates frame by frame, capped at 32 px/frame.
+        // g_thresh is a *linear* pixel threshold (16 px at strength 0,
+        // 4 px at strength 100); the comparison squares it because the
+        // left side is the squared vector length (L1).
         const double g_acc = gravity_acceleration(s);
         const int g_thresh = std::max(1, 16 - (s * 12) / 100);
         const double gh = (a == 0) ? 0.0 : cos_a;
@@ -489,7 +494,7 @@ std::string generate_preset_js(PresetId preset, int strength, std::uint32_t seed
               "  var gh = " << fmt3(gh) << ";\n"
               "  var gv = " << fmt3(gv) << ";\n"
               "  walk_mvs(mvs, function (mv) {\n"
-              "    if ((mv[0] * mv[0] + mv[1] * mv[1]) >= g_thresh) {\n"
+              "    if ((mv[0] * mv[0] + mv[1] * mv[1]) >= (g_thresh * g_thresh)) {\n"
               "      return [mv[0] + Math.round(gravity_vel * gh), mv[1] + Math.round(gravity_vel * gv)];\n"
               "    }\n"
               "    return null;\n"

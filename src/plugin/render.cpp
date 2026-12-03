@@ -29,6 +29,8 @@
 
 #include <cstring>
 #include <memory>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 
 #include "sdk.hpp"
@@ -85,7 +87,21 @@ Settings render_settings(const SCENE_INFO& scene, const OBJECT_INFO& object,
     s.ref_mode = ref_mode_item.value == 1 ? RefMode::Screen : RefMode::Layer;
     s.ref_layer = static_cast<int>(ref_layer_item.value) - 1;
     s.frame_offset = static_cast<std::int64_t>(frame_offset_item.value);
-    s.preset = static_cast<PresetId>(preset_item.value);
+    // L9: a corrupt project can hold a preset index outside 0..20;
+    // casting it blindly used to generate an empty glitch script
+    // that ffedit passed through as a silent "success". Fall back
+    // to Amplify (warn once; this runs every frame).
+    PresetId preset = PresetId::Amplify;
+    if (!preset_from_index(preset_item.value, preset)) {
+        static thread_local bool warned = false;
+        if (!warned) {
+            warned = true;
+            log_warning(&sdk_logger(),
+                        format_string("invalid preset index %d; using MV増幅",
+                                      static_cast<int>(preset_item.value)));
+        }
+    }
+    s.preset = preset;
     s.strength = static_cast<int>(strength_item.value);
     s.seed = static_cast<std::uint32_t>(seed_item.value);
     s.angle = static_cast<int>(angle_item.value);
@@ -105,6 +121,11 @@ Settings render_settings(const SCENE_INFO& scene, const OBJECT_INFO& object,
 // First finished glitch cache file for these settings, generations
 // 0..7. Empty when nothing was generated yet.
 std::filesystem::path find_glitch_file(const Settings& settings) {
+    // H2: after reopening a project the tool versions are still
+    // "unknown" until the first generation, but the hashes were
+    // written with the detected versions. Detect once (at most once
+    // per session) so the lookup matches.
+    refresh_tool_versions_once();
     Context& ctx = context();
     std::string ffgac_version;
     std::string ffedit_version;
@@ -243,6 +264,22 @@ bool apply_cache_frame(FILTER_PROC_VIDEO* video,
 
 } // namespace
 
+// Fallback uid for an effect id, stable across frames (L8):
+// make_uid() returns a different uid on every call, so calling it
+// per frame used to make the cache permanently unfindable when the
+// persisted data was missing. One entry per effect id; the map is
+// tiny (one entry per SceneMosh object in the project).
+std::string fallback_uid(std::int64_t effect_id) {
+    static std::mutex mutex;
+    static std::unordered_map<std::int64_t, std::string> uids;
+    std::lock_guard<std::mutex> lock(mutex);
+    auto it = uids.find(effect_id);
+    if (it != uids.end()) return it->second;
+    std::string uid = make_uid(effect_id);
+    uids.emplace(effect_id, uid);
+    return uid;
+}
+
 bool func_proc_video(FILTER_PROC_VIDEO* video) {
     if (video == nullptr || video->scene == nullptr ||
         video->object == nullptr) {
@@ -265,7 +302,7 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
         }
         uid = data->uid;
     }
-    if (uid.empty()) uid = make_uid(object.effect_id);
+    if (uid.empty()) uid = fallback_uid(object.effect_id);
 
     const std::filesystem::path cache_dir =
         resolve_cache_dir(cache_folder_item.value == nullptr

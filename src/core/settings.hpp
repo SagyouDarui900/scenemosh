@@ -53,6 +53,11 @@ enum class PresetId {
 
 inline constexpr int kPresetCount = 21;
 
+// Largest frame dimension normalize() accepts (M10): a corrupt or
+// hostile size must not ask for a gigantic frame buffer. 16384 is
+// far above any real video frame.
+inline constexpr int kMaxFrameDimension = 16384;
+
 // Japanese display name, e.g. "MV増幅".
 const char* preset_display_name(PresetId preset) noexcept;
 // Stable id used in hashes and file names, e.g. "amplify".

@@ -71,8 +71,11 @@ public:
     // Total size of all cache files, in bytes. 0 when the directory is missing.
     std::uint64_t total_size_bytes() const;
 
-    // Entries whose uid is not in live_uids (or whose src file is missing
-    // while a glitch file references it). Used by "delete unused cache".
+    // Entries whose uid is not in live_uids. A live uid's files are
+    // never orphans, even when the .src file is missing (H3-a).
+    // Used by "delete unused cache" helpers and tests; the panel's
+    // own sweep in items.cpp adds timeline-alias and placed-file
+    // checks on top of this rule.
     std::vector<CacheEntry> orphans(const std::vector<std::string>& live_uids) const;
 
     // Delete one file. Returns false when the file did not exist or

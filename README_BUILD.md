@@ -27,7 +27,7 @@ the panel usability fixes (2026-11-18, DESIGN.md sections 22-23):
 numbered steps and grouped settings, a progress bar, a [生成を中止]
 (cancel) button, failure reasons in the status line, and a unified
 "ffmpeg.exe の場所" file-path input in the panel and the media
-object. The panel is 540x670 with a 72-high segment list and a
+object. The panel is 420x704 with a 72-high segment list and a
 46-high status box, explicit 9pt "Yu Gothic UI" font, DPI-scaled
 coordinates. It also includes the F1/F2 performance optimizations
 (2026-11-18, DESIGN.md section 24) and cut-centred generation
@@ -265,7 +265,7 @@ The panel is laid out in numbered steps (DESIGN.md section 22):
       the status box (wraps to multiple lines). See DESIGN.md
       sections 18 and 23.
 - [ ] Panel layout (grouped, DESIGN.md sections 22-23): the panel is
-      540x670 with three numbered group boxes ("1. 検出する範囲",
+      420x704 with three numbered group boxes ("1. 検出する範囲",
       "2. 生成する内容", "3. 配置と出力"), a step heading, a
       progress bar, and the segment list showing about 3 entries.
       No text is cut off (no regression from the section 18 fix).

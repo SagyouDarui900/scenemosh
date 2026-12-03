@@ -2,6 +2,8 @@
 
 #include "encoder.hpp"
 
+#include <algorithm>
+
 #include "cache_index.hpp"
 #include "presets.hpp"
 #include "process.hpp"
@@ -36,6 +38,10 @@ EncodeResult encode_source(IFrameProvider& provider,
     std::int64_t written = 0;
     bool provider_failed = false;
     bool stop_requested = false;
+    // Bound the run so a hung ffgac cannot block shutdown forever
+    // (M9): 60 s base plus 1 s per frame, capped at 1 h.
+    const int timeout_ms = static_cast<int>(
+        std::min<std::int64_t>(3600000, 60000 + 1000 * total));
     const ProcessResult proc = run_with_stdin(
         tools.ffgac, args,
         [&](StdinSink& sink) {
@@ -55,7 +61,7 @@ EncodeResult encode_source(IFrameProvider& provider,
             }
             return true;
         },
-        -1);
+        timeout_ms);
     result.frames_written = written;
     if (stop_requested) {
         // result.error is already "cancelled during encode"; do not
@@ -69,6 +75,10 @@ EncodeResult encode_source(IFrameProvider& provider,
     }
     if (provider_failed) {
         result.error = "frame provider failed";
+        return result;
+    }
+    if (proc.timed_out) {
+        result.error = "ffgac timed out";
         return result;
     }
     if (proc.exit_code != 0) {
@@ -112,10 +122,19 @@ EncodeResult apply_glitch(const std::filesystem::path& src_path,
     }
     const std::vector<std::string> args = build_ffedit_args(
         preset_feature(settings.preset), script_path, src_path, output_part);
-    const ProcessResult proc = run_capture(tools.ffedit, args, std::nullopt, -1);
+    // Bound the run (M9): 60 s base plus 2 s per frame, capped at 1 h.
+    const std::int64_t frames =
+        std::max<std::int64_t>(0, settings.interval.frame_count());
+    const int timeout_ms = static_cast<int>(
+        std::min<std::int64_t>(3600000, 60000 + 2000 * frames));
+    const ProcessResult proc = run_capture(tools.ffedit, args, std::nullopt, timeout_ms);
     std::filesystem::remove(script_path, ec);
     if (!proc.started) {
         result.error = "could not start ffedit: " + proc.error;
+        return result;
+    }
+    if (proc.timed_out) {
+        result.error = "ffedit timed out";
         return result;
     }
     if (proc.exit_code != 0) {

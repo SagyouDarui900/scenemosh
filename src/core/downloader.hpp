@@ -40,9 +40,11 @@ bool extract_ffglitch(const std::filesystem::path& zip_path,
                       const std::filesystem::path& tool_dir,
                       ILogger* logger);
 
-// Full flow: if the tools are already present, do nothing; otherwise
-// download the archive to a temp file, verify it, extract it, and
-// delete the archive. Returns the tool paths on success.
+// Full flow: if the tools are already present and print a version
+// banner, do nothing; otherwise download the archive to a temp file,
+// verify it, extract it, and delete the archive. A present but
+// damaged tool (no banner) is re-downloaded. Returns the tool paths
+// on success.
 bool ensure_ffglitch(const std::filesystem::path& tool_dir,
                      ILogger* logger);
 

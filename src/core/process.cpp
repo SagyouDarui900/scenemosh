@@ -57,15 +57,31 @@ std::wstring utf8_to_wide(const std::string& text) {
     return out;
 }
 
-// Quote one argument for a Windows command line.
+// Quote one argument for a Windows command line (Microsoft CRT
+// rules). A run of backslashes before a quote — or before the
+// closing quote — must be doubled, or it escapes the quote (L12:
+// a trailing '\' used to merge with the closing quote).
 std::wstring quote_arg(const std::wstring& arg) {
     if (arg.empty()) return L"\"\"";
     if (arg.find_first_of(L" \t\"") == std::wstring::npos) return arg;
     std::wstring out = L"\"";
+    std::size_t backslashes = 0;
     for (wchar_t c : arg) {
-        if (c == L'"') out += L'\\';
+        if (c == L'\\') {
+            ++backslashes;
+            continue;
+        }
+        if (c == L'"') {
+            out.append(backslashes * 2 + 1, L'\\');
+            out += L'"';
+            backslashes = 0;
+            continue;
+        }
+        out.append(backslashes, L'\\');
+        backslashes = 0;
         out += c;
     }
+    out.append(backslashes * 2, L'\\');
     out += L'"';
     return out;
 }

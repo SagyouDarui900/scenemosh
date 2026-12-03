@@ -2,6 +2,9 @@
 
 #include "generator.hpp"
 
+#include <algorithm>
+#include <exception>
+
 #include "cache_index.hpp"
 #include "file_lock.hpp"
 #include "hash.hpp"
@@ -101,20 +104,35 @@ void Generator::worker_loop() {
             job = std::move(queue_.front());
             queue_.pop();
             running_ = true;
-            if (cancel_) {
-                running_ = false;
-                cv_.notify_all();
-                if (job.finished) {
-                    JobResult r;
-                    r.cancelled = true;
-                    r.error = "cancelled before start";
-                    job.finished(r);
-                }
-                continue;
-            }
-            cancel_ = false;
+            // H1: a cancel flag left over from an earlier cancel is
+            // stale and must not cancel this job. cancel() already
+            // applied to everything that existed when it was pressed:
+            // queued jobs were dropped (with their finished callback)
+            // by cancel() itself, and a running job sees the flag
+            // through should_stop and reports cancelled. So a job
+            // dequeued with the flag set is one submitted *after*
+            // the cancel — a new submission supersedes the cancel
+            // (DESIGN.md 23.2) — and runs normally. Clear the flag.
+            cancel_.store(false);
         }
-        JobResult result = run_job(job);
+        // M10: never let an exception (e.g. bad_alloc from a corrupt
+        // size) escape the worker thread and kill the host process.
+        JobResult result;
+        try {
+            result = run_job(job);
+        } catch (const std::exception& e) {
+            result.ok = false;
+            result.error = std::string("internal error: ") + e.what();
+            result.stage = "failed";
+        } catch (...) {
+            result.ok = false;
+            result.error = "internal error: unknown exception";
+            result.stage = "failed";
+        }
+        // The running job has observed any cancel pressed during its
+        // run (should_stop); clear the flag again so it cannot leak
+        // into the next job.
+        cancel_.store(false);
         if (job.finished) job.finished(result);
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -150,7 +168,11 @@ void Generator::ensure_tool_versions() {
     ffedit_version_ = detect_tool_version(tools_.ffedit).value_or("unknown");
     detected_ffgac_ = tools_.ffgac;
     detected_ffedit_ = tools_.ffedit;
-    versions_detected_ = true;
+    // Only remember a successful detection (L11): when detection
+    // fails transiently and leaves "unknown", the next job retries,
+    // so swapping the tools still invalidates the old cache.
+    versions_detected_ =
+        ffgac_version_ != "unknown" && ffedit_version_ != "unknown";
 }
 
 JobResult Generator::run_job(const Job& job) {
@@ -173,8 +195,13 @@ JobResult Generator::run_job(const Job& job) {
                              " instead of scene size " +
                              std::to_string(settings.width) + "x" +
                              std::to_string(settings.height));
-                settings.width = probed_w;
-                settings.height = probed_h;
+                // A probed size is host data too: clamp it like
+                // normalize() does (M10), so a corrupt size cannot
+                // ask for a gigantic frame buffer.
+                settings.width =
+                    std::clamp(probed_w, 1, kMaxFrameDimension);
+                settings.height =
+                    std::clamp(probed_h, 1, kMaxFrameDimension);
             }
         }
         // A failed probe keeps the original size; the encode stage
@@ -249,13 +276,14 @@ JobResult Generator::run_job(const Job& job) {
             can_replace(candidate)) {
             // A finished file for this exact generation already exists
             // and is not locked: reuse it (seed/strength-only re-run).
+            // Fall through to stage 3 instead of returning (H4): an
+            // export requested for this job must still be produced
+            // even when the glitch file itself is a cache hit.
             glitch_final = candidate;
             result.generation = generation;
             result.glitch_path = glitch_final;
             report(1.0, "glitch");
-            result.ok = true;
-            result.stage = "done";
-            return result;
+            break;
         }
         if (std::filesystem::is_regular_file(candidate, ec) && !can_replace(candidate)) {
             continue; // locked by playback: try the next generation
@@ -294,15 +322,23 @@ JobResult Generator::run_job(const Job& job) {
             compute_glitch_hash(settings, ffedit_version, generation);
         const std::filesystem::path export_final =
             cache.export_path(settings.uid, src_hash, glitch_hash);
-        const std::filesystem::path export_part = part_path(export_final);
-        std::string export_error;
-        if (!export_mp4(glitch_final, export_part, settings, job.ffmpeg_exe,
-                        logger_, export_error)) {
-            result.error = export_error;
-            return result;
+        if (std::filesystem::is_regular_file(export_final, ec)) {
+            // The export for this exact glitch already exists (written
+            // through ".part" + rename, so a finished file is whole):
+            // reuse it instead of running ffmpeg again. This is what
+            // makes a cache-hit job (H4) still report an export.
+            result.export_path = export_final;
+        } else {
+            const std::filesystem::path export_part = part_path(export_final);
+            std::string export_error;
+            if (!export_mp4(glitch_final, export_part, settings, job.ffmpeg_exe,
+                            logger_, export_error)) {
+                result.error = export_error;
+                return result;
+            }
+            if (!rename_part(export_part, export_final, result.error)) return result;
+            result.export_path = export_final;
         }
-        if (!rename_part(export_part, export_final, result.error)) return result;
-        result.export_path = export_final;
     }
 
     report(1.0, "done");

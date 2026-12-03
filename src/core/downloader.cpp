@@ -47,6 +47,20 @@ bool download_file(const std::string& url,
         log_error(logger, "download: InternetOpen failed");
         return false;
     }
+    // Bound the download instead of waiting forever (L6): 60 s to
+    // connect, 600 s for a stalled transfer (the POSIX curl path
+    // already has a 600 s timeout).
+    const DWORD connect_timeout_ms = 60000;
+    const DWORD transfer_timeout_ms = 600000;
+    InternetSetOptionW(session, INTERNET_OPTION_CONNECT_TIMEOUT,
+                       const_cast<DWORD*>(&connect_timeout_ms),
+                       sizeof(connect_timeout_ms));
+    InternetSetOptionW(session, INTERNET_OPTION_RECEIVE_TIMEOUT,
+                       const_cast<DWORD*>(&transfer_timeout_ms),
+                       sizeof(transfer_timeout_ms));
+    InternetSetOptionW(session, INTERNET_OPTION_SEND_TIMEOUT,
+                       const_cast<DWORD*>(&transfer_timeout_ms),
+                       sizeof(transfer_timeout_ms));
     std::wstring wide_url;
     {
         const int size = MultiByteToWideChar(CP_UTF8, 0, url.data(),
@@ -99,16 +113,45 @@ bool download_file(const std::string& url,
 
 namespace {
 
+// Escape a path for a PowerShell single-quoted string: ' becomes ''
+// (L6: a ' in the user name under AppData used to break the command
+// or allow injection).
+std::string ps_quote(const std::filesystem::path& p) {
+    std::string s = p.string();
+    std::string out = "'";
+    for (char c : s) {
+        if (c == '\'') out += "''";
+        else out += c;
+    }
+    out += "'";
+    return out;
+}
+
+// Full path to powershell.exe (L6): a bare name depends on the
+// CreateProcess search order.
+std::filesystem::path powershell_exe() {
+#ifdef _WIN32
+    wchar_t sysroot[MAX_PATH];
+    const DWORD len =
+        ::GetEnvironmentVariableW(L"SystemRoot", sysroot, MAX_PATH);
+    if (len > 0 && len < MAX_PATH) {
+        return std::filesystem::path(sysroot) / L"System32" /
+               L"WindowsPowerShell" / L"v1.0" / L"powershell.exe";
+    }
+#endif
+    return std::filesystem::path("powershell.exe");
+}
+
 bool extract_with_unzip(const std::filesystem::path& zip_path,
                         const std::filesystem::path& dest_dir,
                         ILogger* logger) {
 #ifdef _WIN32
     // PowerShell Expand-Archive, run through powershell.exe.
-    const std::string script = "Expand-Archive -LiteralPath '" +
-        zip_path.string() + "' -DestinationPath '" + dest_dir.string() +
-        "' -Force";
+    const std::string script = "Expand-Archive -LiteralPath " +
+        ps_quote(zip_path) + " -DestinationPath " + ps_quote(dest_dir) +
+        " -Force";
     const ProcessResult result = run_capture(
-        "powershell.exe",
+        powershell_exe(),
         {"-NoProfile", "-Command", script}, std::nullopt, 600000);
     if (!result.started || result.exit_code != 0) {
         log_error(logger, "extract: Expand-Archive failed: " + result.stderr_text);
@@ -159,8 +202,17 @@ bool extract_ffglitch(const std::filesystem::path& zip_path,
     }
     bool ok = !found_ffgac.empty() && !found_ffedit.empty();
     if (ok) {
+        // Remove an existing tool first (L10): on Windows,
+        // rename() fails when the destination already exists, so a
+        // half-present install (ffgac.exe there, ffedit.exe missing)
+        // used to make ensure_ffglitch() fail once.
+        std::error_code rec;
+        std::filesystem::remove(tool_dir / ffgac_name, rec);
+        rec.clear();
         std::filesystem::rename(found_ffgac, tool_dir / ffgac_name, ec);
         if (ec) ok = false;
+        ec.clear();
+        std::filesystem::remove(tool_dir / ffedit_name, rec);
         std::filesystem::rename(found_ffedit, tool_dir / ffedit_name, ec);
         if (ec) ok = false;
     }
@@ -170,7 +222,23 @@ bool extract_ffglitch(const std::filesystem::path& zip_path,
 }
 
 bool ensure_ffglitch(const std::filesystem::path& tool_dir, ILogger* logger) {
-    if (find_ffglitch(tool_dir).has_value()) return true;
+    // Presence alone is not enough (L6): a damaged exe that cannot
+    // even print its version banner is re-downloaded here instead of
+    // failing later, at generation time.
+    const std::optional<FFglitchPaths> existing = find_ffglitch(tool_dir);
+    if (existing.has_value()) {
+        if (detect_tool_version(existing->ffgac).has_value() &&
+            detect_tool_version(existing->ffedit).has_value()) {
+            return true;
+        }
+        log_warning(logger,
+                    "FFglitch tools look damaged (no version banner); "
+                    "re-downloading");
+        std::error_code ec;
+        std::filesystem::remove(existing->ffgac, ec);
+        ec.clear();
+        std::filesystem::remove(existing->ffedit, ec);
+    }
     const FFglitchRelease& release = expected_ffglitch_release();
     std::error_code ec;
     std::filesystem::create_directories(tool_dir, ec);

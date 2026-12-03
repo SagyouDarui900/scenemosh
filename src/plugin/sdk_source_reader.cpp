@@ -64,21 +64,34 @@ void on_rendering_done(void* param, int /*frame*/, const void* buffer,
     {
         std::lock_guard<std::mutex> lock(state->mutex);
         state->done = true;
-        state->ok = buffer != nullptr && width > 0 && height > 0;
+        // M10: bound the size before allocating. A corrupt size from
+        // the host must not ask for a gigantic buffer here, on the
+        // host's event thread, where bad_alloc would kill the host.
+        constexpr int kMaxRenderDimension = 16384; // same cap as Settings
+        state->ok = buffer != nullptr && width > 0 && height > 0 &&
+                    width <= kMaxRenderDimension &&
+                    height <= kMaxRenderDimension;
         state->width = width;
         state->height = height;
         if (state->ok) {
-            const std::size_t row_bytes =
-                static_cast<std::size_t>(width) * 4;
-            state->rgba.resize(row_bytes *
-                               static_cast<std::size_t>(height));
-            const auto* src = static_cast<const std::uint8_t*>(buffer);
-            for (int y = 0; y < height; ++y) {
-                std::memcpy(state->rgba.data() +
-                                static_cast<std::size_t>(y) * row_bytes,
-                            src + static_cast<std::size_t>(y) *
-                                      static_cast<std::size_t>(pitch),
-                            row_bytes);
+            try {
+                const std::size_t row_bytes =
+                    static_cast<std::size_t>(width) * 4;
+                state->rgba.resize(row_bytes *
+                                   static_cast<std::size_t>(height));
+                const auto* src = static_cast<const std::uint8_t*>(buffer);
+                for (int y = 0; y < height; ++y) {
+                    std::memcpy(state->rgba.data() +
+                                    static_cast<std::size_t>(y) * row_bytes,
+                                src + static_cast<std::size_t>(y) *
+                                          static_cast<std::size_t>(pitch),
+                                row_bytes);
+                }
+            } catch (...) {
+                // Allocation failure: report it, never throw out of
+                // the host's callback.
+                state->rgba.clear();
+                state->ok = false;
             }
         }
     }
@@ -312,10 +325,17 @@ struct FramebufferScan {
 void scan_framebuffer(void* param, EDIT_SECTION* edit) {
     auto* scan = static_cast<FramebufferScan*>(param);
     int frame = scan->start_frame;
+    int walked = 0;
     while (frame <= scan->end_frame && !scan->found) {
+        // M2: progress guard — the other walks in this codebase stop
+        // when the host returns a span ending before the asked frame.
+        // Without it, a disagreeing host loops this UI-thread walk
+        // forever. The walked cap is a second stop for the same case.
+        if (++walked > 100000) break;
         OBJECT_HANDLE object = edit->find_object(scan->layer, frame);
         if (object == nullptr) break;
         const OBJECT_LAYER_FRAME lf = edit->get_object_layer_frame(object);
+        if (lf.end < frame) break;
         const int count = edit->get_effect_list(object, nullptr, 0);
         if (count > 0) {
             std::vector<EFFECT_HANDLE> effects(

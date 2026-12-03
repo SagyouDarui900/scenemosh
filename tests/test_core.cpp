@@ -13,10 +13,12 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -93,6 +95,18 @@ TEST_CASE("settings: normalize clamps and validate reports") {
     CHECK(s.width == 1);
     CHECK(s.fps_den == 1);
     CHECK(s.validate().empty());
+
+    // M10: width/height are clamped at the top as well as the bottom.
+    Settings big;
+    big.uid = "obj-1";
+    big.cache_dir = "/tmp/x";
+    big.interval = Interval{0, 29};
+    big.width = 100000;
+    big.height = 100000;
+    CHECK(big.normalize());
+    CHECK(big.width == kMaxFrameDimension);
+    CHECK(big.height == kMaxFrameDimension);
+    CHECK(big.validate().empty());
 
     Settings bad;
     bad.uid = "bad uid!"; // space and '!' are unsafe for file names
@@ -192,9 +206,12 @@ TEST_CASE("presets: generated JS is deterministic and well-formed") {
     CHECK(h1 <= 4);
     CHECK(v1 >= -4);
     CHECK(v1 <= 4);
-    // The fixed vector numbers appear in the JS text.
+    // The fixed vector numbers appear in the JS text. Angle 0 means
+    // "right" (M6): strength 50 gives magnitude 12 along the angle,
+    // so fh=12, fv=0 regardless of the seed.
     const std::string js = generate_preset_js(PresetId::Fixed, 50, 42);
-    CHECK(js.find("fh = " + std::to_string(h1)) != std::string::npos);
+    CHECK(js.find("fh = 12") != std::string::npos);
+    CHECK(js.find("fv = 0") != std::string::npos);
 }
 
 TEST_CASE("presets: M4 strength mappings and per-mode JS") {
@@ -282,7 +299,7 @@ TEST_CASE("presets: M4 strength mappings and per-mode JS") {
     };
     CHECK(has(PresetId::Zoom, "zmax"));
     CHECK(has(PresetId::Shear, "shcy"));
-    CHECK(has(PresetId::Shift, "shdh = 2"));
+    CHECK(has(PresetId::Shift, "shdh = 4"));
     CHECK(has(PresetId::Slice, "Math.floor(y / 4)"));
     CHECK(has(PresetId::Smear, "saved[0], mv[1]"));
     CHECK(has(PresetId::Vibrate, "Math.sin(vph"));
@@ -299,6 +316,21 @@ TEST_CASE("presets: M4 strength mappings and per-mode JS") {
     CHECK(has(PresetId::Gravity, "g_thresh"));
     // The delay queue state exists in every script (harmless when unused).
     CHECK(has(PresetId::Amplify, "var mv_queue = []"));
+
+    // M6: angle 0 is "right" even with a nonzero seed — the seed
+    // never picks the direction for Fixed / DriftDelta / Shift.
+    const std::string js_fixed_0 = generate_preset_js(PresetId::Fixed, 50, 42, 0);
+    CHECK(js_fixed_0.find("var fh = 12;") != std::string::npos);
+    CHECK(js_fixed_0.find("var fv = 0;") != std::string::npos);
+    const std::string js_shift_0 = generate_preset_js(PresetId::Shift, 50, 42, 0);
+    CHECK(js_shift_0.find("var shdh = 4;") != std::string::npos);
+    CHECK(js_shift_0.find("var shdv = 0;") != std::string::npos);
+    const std::string js_drift_0 = generate_preset_js(PresetId::DriftDelta, 50, 42, 0);
+    CHECK(js_drift_0.find("drift_h += (16 *") != std::string::npos);
+    CHECK(js_drift_0.find("drift_v += (0 *") != std::string::npos);
+    // L1: the Gravity threshold is compared squared, because the
+    // left side is the squared vector length.
+    CHECK(has(PresetId::Gravity, "g_thresh * g_thresh"));
 
     // Angle parameter tests for directional presets
     CHECK(preset_supports_angle(PresetId::Fixed));
@@ -886,6 +918,40 @@ public:
     }
 };
 
+// Blocks inside read_frame until release() is called, so a test can
+// cancel a job that is provably mid-encode (H1 test).
+class BlockingProvider final : public IFrameProvider {
+public:
+    BlockingProvider(int w, int h, std::int64_t frames) : w_(w), h_(h), frames_(frames) {}
+    std::int64_t frame_count() const override { return frames_; }
+    bool entered() const { return entered_.load(); }
+    void release() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            released_ = true;
+        }
+        cv_.notify_all();
+    }
+    bool read_frame(std::int64_t index, std::span<std::uint8_t> rgba) override {
+        (void)index;
+        entered_.store(true);
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait(lock, [&] { return released_; });
+        if (rgba.size() != static_cast<std::size_t>(w_ * h_ * 4)) return false;
+        std::fill(rgba.begin(), rgba.end(), std::uint8_t{0});
+        for (std::size_t i = 3; i < rgba.size(); i += 4) rgba[i] = 255;
+        return true;
+    }
+
+private:
+    int w_, h_;
+    std::int64_t frames_;
+    std::atomic<bool> entered_{false};
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    bool released_ = false;
+};
+
 } // namespace
 
 TEST_CASE("encoder: probe_frame_size defaults to false") {
@@ -947,6 +1013,165 @@ TEST_CASE("generator: tool versions are detected once per tool paths (F1)") {
     CHECK(lines == 2);
     std::error_code ec;
     fs::remove_all(dir, ec);
+    fs::remove_all(cache, ec);
+}
+#endif
+
+#ifndef _WIN32
+namespace {
+
+// Fake ffgac/ffedit/ffmpeg as shell scripts, so the whole Generator
+// pipeline (encode -> glitch -> export) runs without real tools.
+// ffgac drains stdin and writes a dummy output file (last argument);
+// ffedit writes a dummy file to its -o argument; ffmpeg copies its
+// -i input to its last argument. With no arguments they print a
+// parseable version banner, like the real tools.
+void write_fake_tool(const fs::path& dir, const std::string& name,
+                     const std::string& body) {
+    const fs::path script = dir / name;
+    std::ofstream out(script);
+    out << "#!/bin/sh\n";
+    out << "echo \"" << name << " version 0.10.2 Copyright\" >&2\n";
+    out << "if [ \"$#\" -eq 0 ]; then exit 0; fi\n";
+    out << body;
+    std::error_code ec;
+    fs::permissions(script,
+                    fs::perms::owner_read | fs::perms::owner_write |
+                        fs::perms::owner_exec,
+                    ec);
+}
+
+struct FakeTools {
+    fs::path dir;
+    FFglitchPaths tools;
+    fs::path ffmpeg;
+};
+
+FakeTools make_fake_tools(const std::string& tag) {
+    FakeTools fake;
+    fake.dir = temp_dir(tag);
+    write_fake_tool(fake.dir, "ffgac",
+                    "for last; do true; done\n"
+                    "cat > /dev/null\n"
+                    "printf 'fake-src' > \"$last\"\n"
+                    "exit 0\n");
+    write_fake_tool(fake.dir, "ffedit",
+                    "out=\"\"; prev=\"\"\n"
+                    "for a in \"$@\"; do\n"
+                    "  if [ \"$prev\" = \"-o\" ]; then out=\"$a\"; fi\n"
+                    "  prev=\"$a\"\n"
+                    "done\n"
+                    "printf 'fake-glitch' > \"$out\"\n"
+                    "exit 0\n");
+    write_fake_tool(fake.dir, "ffmpeg",
+                    "in=\"\"; prev=\"\"\n"
+                    "for a in \"$@\"; do\n"
+                    "  if [ \"$prev\" = \"-i\" ]; then in=\"$a\"; fi\n"
+                    "  prev=\"$a\"\n"
+                    "done\n"
+                    "for last; do true; done\n"
+                    "cp \"$in\" \"$last\"\n"
+                    "exit 0\n");
+    fake.tools = FFglitchPaths{fake.dir, fake.dir / "ffgac",
+                               fake.dir / "ffedit"};
+    fake.ffmpeg = fake.dir / "ffmpeg";
+    return fake;
+}
+
+} // namespace
+
+TEST_CASE("generator: cancel then re-submit succeeds (H1)") {
+    // Before the fix, cancel() left the flag set forever, so the
+    // job submitted after a cancel was reported "cancelled before
+    // start" and no generation ever ran again until restart.
+    const FakeTools fake = make_fake_tools("h1");
+    const fs::path cache = temp_dir("h1cache");
+    Settings s = base_settings(cache);
+    s.width = 32;
+    s.height = 24;
+    auto provider = std::make_shared<BlockingProvider>(32, 24, 30);
+    VectorLogger log;
+    Generator gen(fake.tools, &log);
+
+    JobResult first;
+    Job job1;
+    job1.settings = s;
+    job1.provider = provider;
+    job1.finished = [&](const JobResult& r) { first = r; };
+    gen.submit(std::move(job1));
+
+    // Wait until the worker is provably blocked inside the provider.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!provider->entered() &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    REQUIRE(provider->entered());
+    gen.cancel();
+    provider->release();
+    gen.wait_idle();
+    CHECK(!first.ok);
+    CHECK(first.cancelled);
+
+    // A fresh job after the cancel must run normally.
+    JobResult second;
+    Job job2;
+    job2.settings = s;
+    job2.provider = std::make_shared<FakeProvider>(32, 24, 30);
+    job2.finished = [&](const JobResult& r) { second = r; };
+    gen.submit(std::move(job2));
+    gen.wait_idle();
+    CHECK_MESSAGE(second.ok, second.error);
+    CHECK(!second.cancelled);
+    CHECK(fs::is_regular_file(second.glitch_path));
+    std::error_code ec;
+    fs::remove_all(fake.dir, ec);
+    fs::remove_all(cache, ec);
+}
+
+TEST_CASE("generator: cache hit still exports when export_mp4 is on (H4)") {
+    // Before the fix, the stage-2 cache-reuse path returned early,
+    // so the export step never ran on a cache hit and export_path
+    // stayed empty.
+    const FakeTools fake = make_fake_tools("h4");
+    const fs::path cache = temp_dir("h4cache");
+    Settings s = base_settings(cache);
+    s.width = 32;
+    s.height = 24;
+    s.export_mp4 = true;
+    auto provider = std::make_shared<FakeProvider>(32, 24, 30);
+    VectorLogger log;
+    Generator gen(fake.tools, &log);
+
+    JobResult first;
+    Job job1;
+    job1.settings = s;
+    job1.provider = provider;
+    job1.ffmpeg_exe = fake.ffmpeg;
+    job1.finished = [&](const JobResult& r) { first = r; };
+    gen.submit(std::move(job1));
+    gen.wait_idle();
+    REQUIRE_MESSAGE(first.ok, first.error);
+    REQUIRE(!first.export_path.empty());
+    CHECK(fs::is_regular_file(first.export_path));
+
+    // Same settings again: the glitch file is reused, but the
+    // export must still be reported.
+    JobResult second;
+    Job job2;
+    job2.settings = s;
+    job2.provider = provider;
+    job2.ffmpeg_exe = fake.ffmpeg;
+    job2.finished = [&](const JobResult& r) { second = r; };
+    gen.submit(std::move(job2));
+    gen.wait_idle();
+    CHECK_MESSAGE(second.ok, second.error);
+    CHECK(second.glitch_path == first.glitch_path);
+    CHECK(!second.export_path.empty());
+    CHECK(fs::is_regular_file(second.export_path));
+    CHECK(second.export_path == first.export_path);
+    std::error_code ec;
+    fs::remove_all(fake.dir, ec);
     fs::remove_all(cache, ec);
 }
 #endif

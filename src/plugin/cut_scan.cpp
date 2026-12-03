@@ -83,18 +83,6 @@ void scan_callback(void* param, EDIT_SECTION* edit) {
 
 } // namespace
 
-CutScanResult scan_layer_spans(EDIT_SECTION* edit, int layer,
-                               int scan_start, int scan_end) {
-    CutScanResult result;
-    if (edit == nullptr || scan_end < scan_start) {
-        result.error = "invalid scan range";
-        return result;
-    }
-    ScanParam param{layer, scan_start, scan_end, CutScanResult{}};
-    scan_callback(&param, edit);
-    return param.result;
-}
-
 bool scan_cut_segments(EDIT_HANDLE* edit, int layer, int before_frames,
                        int after_frames, int scan_start, int scan_end,
                        std::vector<CutSegment>& out, std::string& error,

@@ -46,12 +46,6 @@ struct CutScanResult {
     std::string error;
 };
 
-// Walk the target layer inside one read section. Collects the spans
-// in [scan_start, scan_end], clamped to that range. Returns the spans
-// found so far even when the scan stopped early.
-CutScanResult scan_layer_spans(EDIT_SECTION* edit, int layer,
-                               int scan_start, int scan_end);
-
 // Run the whole scan (read lock + core segment detection) and return
 // the glitch segments in the requested mode (design doc section 26).
 // Returns false when nothing could be scanned (edit handle missing,

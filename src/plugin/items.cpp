@@ -196,7 +196,17 @@ Settings build_settings(const EDIT_INFO& info, const OBJECT_INFO& object,
     s.ref_mode = ref_mode_item.value == 1 ? RefMode::Screen : RefMode::Layer;
     s.ref_layer = static_cast<int>(ref_layer_item.value) - 1;
     s.frame_offset = static_cast<std::int64_t>(frame_offset_item.value);
-    s.preset = static_cast<PresetId>(preset_item.value);
+    // L9: a corrupt project can hold a preset index outside 0..20;
+    // casting it blindly used to generate an empty glitch script
+    // that ffedit passed through as a silent "success". Fall back
+    // to Amplify and say so.
+    PresetId preset = PresetId::Amplify;
+    if (!preset_from_index(preset_item.value, preset)) {
+        log_warning(&sdk_logger(),
+                    format_string("invalid preset index %d; using MV増幅",
+                                  static_cast<int>(preset_item.value)));
+    }
+    s.preset = preset;
     s.strength = static_cast<int>(strength_item.value);
     s.seed = static_cast<std::uint32_t>(seed_item.value);
     s.angle = static_cast<int>(angle_item.value);
@@ -409,9 +419,12 @@ void delete_cache_for_uid(const std::string& uid,
         CacheIndex index(dir);
         for (const CacheEntry& entry : index.list()) {
             if (entry.uid == uid) {
-                if (std::filesystem::remove(entry.path, ec)) {
+                // L13: a fresh error_code per file; a reused one kept
+                // an earlier error and mis-counted "locked" files.
+                std::error_code rec;
+                if (std::filesystem::remove(entry.path, rec)) {
                     ++removed;
-                } else if (ec) {
+                } else if (rec) {
                     ++locked;
                 }
             }
@@ -421,9 +434,10 @@ void delete_cache_for_uid(const std::string& uid,
         for (const auto& item : std::filesystem::directory_iterator(dir, ec)) {
             const std::string name = item.path().filename().string();
             if (name.rfind(prefix, 0) == 0) {
-                if (std::filesystem::remove(item.path(), ec)) {
+                std::error_code rec;
+                if (std::filesystem::remove(item.path(), rec)) {
                     ++removed;
-                } else if (ec) {
+                } else if (rec) {
                     ++locked;
                 }
             }
@@ -501,12 +515,28 @@ void on_delete_cache_button(EDIT_SECTION* edit) {
 }
 
 void on_delete_unused_button(EDIT_SECTION* edit) {
+    Context& ctx = context();
+    // L14: scan every folder the cache can live in — the media
+    // object's folder item, the panel's project/default folder, and
+    // the default folder — instead of only the media object's one.
+    // Otherwise the panel's project cache was never swept.
     std::vector<std::filesystem::path> dirs = {default_cache_dir()};
-    const std::filesystem::path proj_cache = resolve_cache_dir(
+    const std::filesystem::path item_cache = resolve_cache_dir(
         cache_folder_item.value == nullptr
             ? std::wstring_view{}
             : std::wstring_view(cache_folder_item.value));
-    if (proj_cache != dirs.front()) dirs.push_back(proj_cache);
+    const std::filesystem::path panel_cache = resolve_cache_dir({});
+    for (const std::filesystem::path& d : {item_cache, panel_cache}) {
+        if (d != dirs.front() &&
+            std::find(dirs.begin(), dirs.end(), d) == dirs.end()) {
+            dirs.push_back(d);
+        }
+    }
+    // H3-b: files the panel placed on the timeline, recorded at
+    // placement time. The timeline-alias check below depends on the
+    // host's alias data naming the file, which the SDK does not
+    // guarantee; this list does not.
+    const std::unordered_set<std::string> placed = placed_file_set();
 
     std::unordered_set<std::string> active_uids;
     std::string timeline_aliases;
@@ -563,38 +593,58 @@ void on_delete_unused_button(EDIT_SECTION* edit) {
             } else if (active_uids.find(entry.uid) != active_uids.end()) {
                 // SceneMosh media object on timeline uses this uid
                 is_directly_used = true;
+            } else if (placed.count(placed_file_key(entry.path)) != 0) {
+                // Placed by the panel (H3-b): the alias text may not
+                // name the file, but the placement record does.
+                is_directly_used = true;
             }
 
+            // H3-a: a file in use is never deleted, whatever else is
+            // true about it. The old code fell through to the
+            // orphan-src rule below even for in-use files.
+            if (is_directly_used) continue;
+
             bool should_remove = false;
-            if (timeline_scanned && !is_directly_used) {
+            if (timeline_scanned) {
                 // Not referenced on the timeline
                 should_remove = true;
             } else if (!entry.is_src) {
-                // Glitch cache without source video is invalid
+                // No timeline to check against: only drop a glitch
+                // file whose source video is gone.
                 const std::filesystem::path src =
                     index.src_path(entry.uid, entry.src_hash);
-                if (!std::filesystem::exists(src, ec)) {
+                std::error_code sec;
+                if (!std::filesystem::exists(src, sec)) {
                     should_remove = true;
                 }
             }
             if (should_remove) {
-                if (std::filesystem::remove(entry.path, ec)) {
+                // L13: a fresh error_code per file.
+                std::error_code rec;
+                if (std::filesystem::remove(entry.path, rec)) {
                     ++removed;
-                } else if (ec) {
+                } else if (rec) {
                     ++locked;
                 }
             }
         }
 
-        // Clean up orphan .part files
-        for (const auto& item :
-             std::filesystem::directory_iterator(cache_dir, ec)) {
-            const std::filesystem::path p = item.path();
-            if (p.extension() == L".mp4" && p.stem().extension() == L".part") {
-                if (std::filesystem::remove(p, ec)) {
-                    ++removed;
-                } else if (ec) {
-                    ++locked;
+        // Clean up orphan .part files — but never while a generation
+        // is running (L17): a job may be writing one right now, and
+        // deleting it would fail the job.
+        const bool generator_busy =
+            ctx.generator != nullptr && ctx.generator->busy();
+        if (!generator_busy) {
+            for (const auto& item :
+                 std::filesystem::directory_iterator(cache_dir, ec)) {
+                const std::filesystem::path p = item.path();
+                if (p.extension() == L".mp4" && p.stem().extension() == L".part") {
+                    std::error_code rec;
+                    if (std::filesystem::remove(p, rec)) {
+                        ++removed;
+                    } else if (rec) {
+                        ++locked;
+                    }
                 }
             }
         }
