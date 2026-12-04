@@ -76,6 +76,7 @@ SceneMosh には、**「① パネルからのカット一括配置」** と **�
 | **参照レイヤー** | 参照する動画クリップのレイヤー番号（1〜100）。 |
 | **フレームオフセット** | 読み取り開始位置の微調整（-600〜+600f）。 |
 | **繋ぎ目前(f) / 繋ぎ目後(f)** | カット前後の取り込み幅（合計フレーム数 = 前 + 後）。 |
+| **オブジェクト長に合わせる** | ON の場合、繋ぎ目前(f) / 繋ぎ目後(f) を無視し、タイムライン上の SceneMosh オブジェクトの長さそのままで生成・描画します（既定: OFF）。 |
 | **プリセット** | 21種類のエフェクトから選択。 |
 | **強度** | エフェクトの強さ（0〜100）。 |
 | **seed** | 乱数シード（0〜100000）。 |
@@ -155,8 +156,8 @@ FFglitch は GPL ライセンスのため、本プラグインには同梱され
 1. [FFglitch 公式サイト](https://ffglitch.org/download/) より `ffglitch-0.10.2-windows-x86_64.zip` をダウンロードします。
 2. 以下のフォルダを作成し、展開した `ffgac.exe` と `ffedit.exe` を配置します：
    ```
-   %APPDATA%\scenemosh\ffglitch\
-   (例: C:\Users\<ユーザー名>\AppData\Roaming\scenemosh\ffglitch\)
+   <AviUtl2 アプリデータフォルダ>\Plugin\scenemosh\ffglitch\
+   (例: C:\ProgramData\aviutl2\Plugin\scenemosh\ffglitch\)
    ```
 
 ---
