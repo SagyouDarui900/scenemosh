@@ -389,7 +389,7 @@ std::string placed_file_key(const std::filesystem::path& file) {
     std::error_code ec;
     std::filesystem::path abs = std::filesystem::absolute(file, ec);
     if (ec) abs = file;
-    std::string key = abs.lexically_normal().string();
+    std::string key = wide_to_utf8(abs.lexically_normal().wstring());
 #ifdef _WIN32
     for (char& c : key) {
         c = static_cast<char>(

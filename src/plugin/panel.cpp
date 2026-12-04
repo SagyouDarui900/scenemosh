@@ -1306,7 +1306,7 @@ LRESULT CALLBACK panel_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam,
         case WM_CTLCOLORSTATIC:
         case WM_CTLCOLORBTN: {
             HDC hdc = reinterpret_cast<HDC>(wparam);
-            SetBkMode(hdc, TRANSPARENT);
+            SetBkMode(hdc, OPAQUE);
             SetBkColor(hdc, GetSysColor(COLOR_WINDOW));
             return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_WINDOW));
         }
@@ -1338,7 +1338,7 @@ HWND create_panel_window(HOST_APP_TABLE* host, HINSTANCE instance) {
     if (!class_registered) {
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);
-        wc.style = 0;
+        wc.style = CS_HREDRAW | CS_VREDRAW;
         wc.lpfnWndProc = &panel_wnd_proc;
         wc.hInstance = instance;
         // IDC_ARROW is MAKEINTRESOURCEA; the wide call needs the
@@ -1357,8 +1357,8 @@ HWND create_panel_window(HOST_APP_TABLE* host, HINSTANCE instance) {
     Context& ctx = context();
     if (ctx.edit != nullptr) parent = ctx.edit->get_host_app_window();
     HWND hwnd = CreateWindowExW(0, L"SceneMoshPanel", L"SceneMosh",
-                                WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN, 0, 0,
-                                420, 704, parent, nullptr, instance, nullptr);
+                                WS_CHILD | WS_VISIBLE, 0, 0, 420, 704, parent,
+                                nullptr, instance, nullptr);
     if (hwnd == nullptr) {
         log_error(&sdk_logger(), "panel: could not create the window");
         return nullptr;
