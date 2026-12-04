@@ -91,6 +91,7 @@ constexpr int kIdModeObjectRadio = 122;
 constexpr int kIdSummaryLabel = 123;
 constexpr int kIdAngleLabel = 124;
 constexpr int kIdAngleEdit = 125;
+constexpr int kIdRefModeCombo = 126;
 
 // Posted by a job's finished callback (worker thread) when one panel
 // job ends. wParam = entry index, lParam = 1 when ok, 0 on failure.
@@ -408,7 +409,8 @@ void update_selection_summary(HWND parent) {
 // for the same scene / layer / segment, so a re-run reuses the cache.
 Settings build_panel_settings(const SegmentEntry& entry, int preset_index,
                               int strength, std::uint32_t seed, int angle,
-                              const EDIT_INFO& info, bool export_mp4) {
+                              const EDIT_INFO& info, bool export_mp4,
+                              RefMode ref_mode) {
     Settings s;
     int target_layer = 0;
     int scene_id = 0;
@@ -420,7 +422,7 @@ Settings build_panel_settings(const SegmentEntry& entry, int preset_index,
     s.uid = format_string("panel-s%d-l%d-%lld-%lld", scene_id, target_layer + 1,
                           static_cast<long long>(entry.segment.start_frame),
                           static_cast<long long>(entry.segment.end_frame));
-    s.ref_mode = RefMode::Layer;
+    s.ref_mode = ref_mode;
     s.ref_layer = target_layer;
     s.frame_offset = 0;
     s.preset = static_cast<PresetId>(preset_index);
@@ -443,6 +445,12 @@ Settings build_panel_settings(const SegmentEntry& entry, int preset_index,
     }
     s.normalize();
     return s;
+}
+
+RefMode panel_ref_mode(HWND parent) {
+    const LRESULT sel =
+        SendMessageW(GetDlgItem(parent, kIdRefModeCombo), CB_GETCURSEL, 0, 0);
+    return sel == 1 ? RefMode::Screen : RefMode::Layer;
 }
 
 int panel_preset_index(HWND parent) {
@@ -487,10 +495,11 @@ std::filesystem::path panel_ffmpeg_exe(HWND parent) {
 bool find_generated_cache(const SegmentEntry& entry, const EDIT_INFO& info,
                           HWND parent, std::filesystem::path& out_path) {
     const bool export_mp4 = control_checked(parent, kIdExportCheck);
+    const RefMode ref_mode = panel_ref_mode(parent);
     const Settings settings = build_panel_settings(
         entry, panel_preset_index(parent), control_int(parent, kIdStrengthEdit, 50),
         static_cast<std::uint32_t>(control_int(parent, kIdSeedEdit, 0)),
-        control_int(parent, kIdAngleEdit, 0), info, export_mp4);
+        control_int(parent, kIdAngleEdit, 0), info, export_mp4, ref_mode);
     // H2: detect the tool versions once when still "unknown", so a
     // reopened project's cache is found. M5: read the version
     // strings under the mutex (the ensure thread writes them).
@@ -833,7 +842,13 @@ void on_generate(HWND parent) {
         static_cast<std::uint32_t>(control_int(parent, kIdSeedEdit, 0));
     const int angle = control_int(parent, kIdAngleEdit, 0);
     const bool export_mp4 = control_checked(parent, kIdExportCheck);
+    const RefMode ref_mode = panel_ref_mode(parent);
     const std::filesystem::path ffmpeg_exe = panel_ffmpeg_exe(parent);
+    if (ref_mode == RefMode::Screen) {
+        log_warning(&sdk_logger(),
+                    "panel generation: 画面キャプチャモードを使用します。"
+                    "AviUtl2 本体の仕様によりプレビュー位置のフレームが固定出力される場合があります。");
+    }
     int target_layer = 0;
     {
         std::lock_guard<std::mutex> lock(g_state.mutex);
@@ -854,18 +869,19 @@ void on_generate(HWND parent) {
         }
         const Settings settings =
             build_panel_settings(entry_copy, preset_index, strength, seed, angle,
-                                 info, export_mp4);
+                                 info, export_mp4, ref_mode);
         // M1: refuse generation when the target layer holds a
         // framebuffer object (rendering it can crash the host,
         // DESIGN.md 14). The media object checks this before
         // generating; the panel only relied on the cut scan, which
         // runs before a framebuffer object can be added to the
         // layer. A rejected layer stays rejected for the session.
-        if (is_rejected_layer(target_layer) ||
-            panel_layer_has_framebuffer(
-                ctx.edit, target_layer,
-                static_cast<int>(settings.interval.start_frame),
-                static_cast<int>(settings.interval.end_frame))) {
+        if (ref_mode == RefMode::Layer &&
+            (is_rejected_layer(target_layer) ||
+             panel_layer_has_framebuffer(
+                 ctx.edit, target_layer,
+                 static_cast<int>(settings.interval.start_frame),
+                 static_cast<int>(settings.interval.end_frame)))) {
             remember_rejected_layer(target_layer);
             {
                 std::lock_guard<std::mutex> lock(g_state.mutex);
@@ -884,9 +900,16 @@ void on_generate(HWND parent) {
             continue;
         }
         const std::int64_t count = settings.interval.frame_count();
-        auto provider = std::make_shared<LayerSourceReader>(
-            ctx.edit, target_layer, settings.interval.start_frame, count,
-            settings.width, settings.height, &sdk_logger());
+        std::shared_ptr<IFrameProvider> provider;
+        if (ref_mode == RefMode::Screen) {
+            provider = std::make_shared<ScreenSourceReader>(
+                ctx.edit, settings.interval.start_frame, count, settings.width,
+                settings.height, &sdk_logger());
+        } else {
+            provider = std::make_shared<LayerSourceReader>(
+                ctx.edit, target_layer, settings.interval.start_frame, count,
+                settings.width, settings.height, &sdk_logger());
+        }
 
         Job job;
         job.settings = settings;
@@ -1121,12 +1144,21 @@ void build_controls(HWND hwnd) {
     // 1. 検出する範囲
     make_control(hwnd, L"BUTTON", L"1. 検出する範囲", BS_GROUPBOX, S(12),
                  S(28), S(396), S(124), 0);
-    make_control(hwnd, L"STATIC", L"対象レイヤー", 0, S(24), S(50), S(100),
+    make_control(hwnd, L"STATIC", L"対象レイヤー", 0, S(24), S(50), S(76),
                  S(16), 0);
     make_control(hwnd, L"EDIT", L"1", ES_NUMBER | ES_AUTOHSCROLL | WS_BORDER,
-                 S(128), S(48), S(72), S(22), kIdLayerEdit);
-    make_control(hwnd, L"STATIC", L"(1始まり)", 0, S(208), S(50), S(84),
+                 S(104), S(48), S(46), S(22), kIdLayerEdit);
+    make_control(hwnd, L"STATIC", L"(1始まり)", 0, S(154), S(50), S(58),
                  S(16), 0);
+    make_control(hwnd, L"STATIC", L"参照", 0, S(218), S(50), S(32), S(16), 0);
+    HWND ref_combo = make_control(hwnd, L"COMBOBOX", L"",
+                                  CBS_DROPDOWNLIST | WS_VSCROLL, S(254), S(48),
+                                  S(142), S(100), kIdRefModeCombo);
+    SendMessageW(ref_combo, CB_ADDSTRING, 0,
+                 reinterpret_cast<LPARAM>(L"レイヤー参照"));
+    SendMessageW(ref_combo, CB_ADDSTRING, 0,
+                 reinterpret_cast<LPARAM>(L"画面キャプチャ"));
+    SendMessageW(ref_combo, CB_SETCURSEL, 0, 0);
     make_control(hwnd, L"STATIC", L"繋ぎ目前(f)", 0, S(24), S(76), S(100),
                  S(16), 0);
     make_control(hwnd, L"EDIT", L"30", ES_NUMBER | ES_AUTOHSCROLL | WS_BORDER,

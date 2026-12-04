@@ -125,17 +125,20 @@ void resolve_object(void* param, EDIT_SECTION* edit) {
 // not necessarily the scene size (design doc section 19).
 bool wait_for_render(const std::shared_ptr<RenderRequest>& state,
                      std::chrono::seconds timeout, ILogger* logger,
-                     const char* what, int& width, int& height) {
+                     const char* what, int scene_frame, int& width,
+                     int& height) {
     std::unique_lock<std::mutex> lock(state->mutex);
     const bool finished = state->cv.wait_for(lock, timeout, [&] {
         return state->done;
     });
     if (!finished) {
-        log_error(logger, std::string(what) + ": rendering timed out");
+        log_error(logger, std::string(what) + ": rendering timed out at frame " +
+                              std::to_string(scene_frame));
         return false;
     }
     if (!state->ok) {
-        log_error(logger, std::string(what) + ": rendering failed");
+        log_error(logger, std::string(what) + ": rendering failed at frame " +
+                              std::to_string(scene_frame));
         return false;
     }
     width = state->width;
@@ -146,10 +149,10 @@ bool wait_for_render(const std::shared_ptr<RenderRequest>& state,
 bool wait_request(const std::shared_ptr<RenderRequest>& state,
                   std::chrono::seconds timeout, std::span<std::uint8_t> rgba,
                   int width, int height, ILogger* logger,
-                  const char* what) {
+                  const char* what, int scene_frame) {
     int rendered_w = 0;
     int rendered_h = 0;
-    if (!wait_for_render(state, timeout, logger, what, rendered_w,
+    if (!wait_for_render(state, timeout, logger, what, scene_frame, rendered_w,
                          rendered_h)) {
         return false;
     }
@@ -251,7 +254,7 @@ bool LayerSourceReader::read_frame(std::int64_t index,
     int rendered_w = 0;
     int rendered_h = 0;
     if (!wait_for_render(state, kLayerTimeout, logger_, "layer render",
-                         rendered_w, rendered_h)) {
+                         scene_frame, rendered_w, rendered_h)) {
         return false;
     }
     if (rendered_w == width_ && rendered_h == height_) {
@@ -310,7 +313,7 @@ bool ScreenSourceReader::read_frame(std::int64_t index,
         return false;
     }
     return wait_request(state, kScreenTimeout, rgba, width_, height_, logger_,
-                        "screen render");
+                        "screen render", scene_frame);
 }
 
 namespace {
