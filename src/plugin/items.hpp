@@ -46,6 +46,7 @@ extern FILTER_ITEM_TRACK ref_layer_item;       // 1..100, shown 1-based
 extern FILTER_ITEM_TRACK frame_offset_item;    // frames
 extern FILTER_ITEM_TRACK before_frames_item;   // lead-in frames, 0..600
 extern FILTER_ITEM_TRACK after_frames_item;    // lead-out frames, 0..600
+extern FILTER_ITEM_CHECK match_object_length_item; // ignore lead-in/out; use object span only
 extern FILTER_ITEM_SELECT preset_item;         // 0..16, see settings.hpp
 extern FILTER_ITEM_TRACK strength_item;        // 0..100
 extern FILTER_ITEM_TRACK seed_item;            // 0..100000

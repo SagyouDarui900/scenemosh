@@ -75,12 +75,16 @@ std::filesystem::path app_data_dir() {
     return dir;
 }
 
+std::filesystem::path plugin_data_dir() {
+    return app_data_dir() / L"Plugin" / L"scenemosh";
+}
+
 std::filesystem::path default_cache_dir() {
-    return app_data_dir() / L"scenemosh" / L"cache";
+    return plugin_data_dir() / L"cache";
 }
 
 std::filesystem::path default_tools_dir() {
-    return app_data_dir() / L"scenemosh" / L"ffglitch";
+    return plugin_data_dir() / L"ffglitch";
 }
 
 void set_project_path(std::wstring_view path) {
@@ -378,7 +382,7 @@ void refresh_tool_versions_once() {
 }
 
 std::filesystem::path placed_files_path() {
-    return app_data_dir() / L"scenemosh" / L"placed_files.txt";
+    return plugin_data_dir() / L"placed_files.txt";
 }
 
 std::string placed_file_key(const std::filesystem::path& file) {

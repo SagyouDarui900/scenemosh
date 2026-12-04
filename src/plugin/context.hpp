@@ -89,9 +89,11 @@ void set_cache_handle(CACHE_HANDLE* handle);
 // Application data folder from CONFIG_HANDLE, or the temp folder when
 // no config handle is available. Always ends without a separator.
 std::filesystem::path app_data_dir();
-// Default cache folder: <app data>\scenemosh\cache
+// Plugin data folder: <app data>\Plugin\scenemosh
+std::filesystem::path plugin_data_dir();
+// Default cache folder: <app data>\Plugin\scenemosh\cache
 std::filesystem::path default_cache_dir();
-// Default FFglitch tool folder: <app data>\scenemosh\ffglitch
+// Default FFglitch tool folder: <app data>\Plugin\scenemosh\ffglitch
 std::filesystem::path default_tools_dir();
 // The folder item value (empty = default) resolved to a real folder.
 std::filesystem::path resolve_cache_dir(std::wstring_view folder_item);

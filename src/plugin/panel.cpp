@@ -294,7 +294,7 @@ std::wstring entry_line(const SegmentEntry& entry, int index) {
 // has no other saved settings; the other inputs keep their initial
 // values. A missing or unreadable file means the default (cut).
 std::filesystem::path panel_settings_path() {
-    return app_data_dir() / L"scenemosh" / L"panel_settings.txt";
+    return plugin_data_dir() / L"panel_settings.txt";
 }
 
 SegmentMode load_panel_segment_mode() {
@@ -1303,6 +1303,13 @@ LRESULT CALLBACK panel_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam,
         case kMsgProgress:
             on_progress(hwnd, wparam);
             return 0;
+        case WM_CTLCOLORSTATIC:
+        case WM_CTLCOLORBTN: {
+            HDC hdc = reinterpret_cast<HDC>(wparam);
+            SetBkMode(hdc, TRANSPARENT);
+            SetBkColor(hdc, GetSysColor(COLOR_WINDOW));
+            return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_WINDOW));
+        }
         case WM_DESTROY:
             if (g_font != nullptr && !g_font_is_stock) {
                 DeleteObject(g_font);
@@ -1331,14 +1338,14 @@ HWND create_panel_window(HOST_APP_TABLE* host, HINSTANCE instance) {
     if (!class_registered) {
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);
-        wc.style = CS_HREDRAW | CS_VREDRAW;
+        wc.style = 0;
         wc.lpfnWndProc = &panel_wnd_proc;
         wc.hInstance = instance;
         // IDC_ARROW is MAKEINTRESOURCEA; the wide call needs the
         // numeric id directly (32512).
         wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
         wc.hbrBackground =
-            reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+            reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
         wc.lpszClassName = L"SceneMoshPanel";
         if (RegisterClassExW(&wc) == 0) {
             log_error(&sdk_logger(), "panel: could not register window class");
@@ -1350,8 +1357,8 @@ HWND create_panel_window(HOST_APP_TABLE* host, HINSTANCE instance) {
     Context& ctx = context();
     if (ctx.edit != nullptr) parent = ctx.edit->get_host_app_window();
     HWND hwnd = CreateWindowExW(0, L"SceneMoshPanel", L"SceneMosh",
-                                WS_CHILD | WS_VISIBLE, 0, 0, 420, 704, parent,
-                                nullptr, instance, nullptr);
+                                WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN, 0, 0,
+                                420, 704, parent, nullptr, instance, nullptr);
     if (hwnd == nullptr) {
         log_error(&sdk_logger(), "panel: could not create the window");
         return nullptr;

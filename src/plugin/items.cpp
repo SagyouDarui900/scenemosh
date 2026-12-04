@@ -67,6 +67,7 @@ FILTER_ITEM_TRACK frame_offset_item{L"フレームオフセット", 0, -600, 600
 // Both default to 30; 0 means no lead-in / lead-out.
 FILTER_ITEM_TRACK before_frames_item{L"繋ぎ目前(f)", 30, 0, 600};
 FILTER_ITEM_TRACK after_frames_item{L"繋ぎ目後(f)", 30, 0, 600};
+FILTER_ITEM_CHECK match_object_length_item{L"オブジェクト長に合わせる", false};
 FILTER_ITEM_SELECT preset_item{L"プリセット", 0, preset_list};
 FILTER_ITEM_TRACK strength_item{L"強度", 50, 0, 100};
 FILTER_ITEM_TRACK seed_item{L"seed", 0, 0, 100000};
@@ -98,6 +99,7 @@ void* filter_items[] = {
     &frame_offset_item,
     &before_frames_item,
     &after_frames_item,
+    &match_object_length_item,
     &group_effect,
     &preset_item,
     &strength_item,
@@ -166,11 +168,13 @@ std::int64_t clamp_span_frames(std::int64_t v) {
 } // namespace
 
 std::int64_t media_before_frames() {
+    if (match_object_length_item.value) return 0;
     return clamp_span_frames(
         static_cast<std::int64_t>(before_frames_item.value));
 }
 
 std::int64_t media_after_frames() {
+    if (match_object_length_item.value) return 0;
     return clamp_span_frames(
         static_cast<std::int64_t>(after_frames_item.value));
 }
