@@ -72,7 +72,12 @@ bool ends_with(const std::string& s, const std::string& suffix) {
 } // namespace
 
 std::optional<CacheEntry> parse_cache_filename(const std::filesystem::path& path) {
-    const std::string name = path.filename().string();
+    std::string name;
+    try {
+        name = path.filename().string();
+    } catch (...) {
+        return std::nullopt;
+    }
     CacheEntry entry;
     entry.path = path;
 
@@ -168,14 +173,15 @@ std::vector<CacheEntry> CacheIndex::list() const {
     std::vector<CacheEntry> out;
     std::error_code ec;
     if (!std::filesystem::is_directory(dir_, ec)) return out;
-    for (const auto& item : std::filesystem::directory_iterator(dir_, ec)) {
-        if (ec) break;
-        if (!item.is_regular_file(ec)) continue;
-        if (auto entry = parse_cache_filename(item.path())) out.push_back(*entry);
+    for (auto it = std::filesystem::directory_iterator(dir_, ec);
+         !ec && it != std::filesystem::directory_iterator();
+         it.increment(ec)) {
+        if (!it->is_regular_file(ec)) continue;
+        if (auto entry = parse_cache_filename(it->path())) out.push_back(*entry);
     }
     std::sort(out.begin(), out.end(),
               [](const CacheEntry& a, const CacheEntry& b) {
-                  return a.path.filename().string() < b.path.filename().string();
+                  return a.path.filename().wstring() < b.path.filename().wstring();
               });
     return out;
 }

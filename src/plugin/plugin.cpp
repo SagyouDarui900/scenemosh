@@ -20,6 +20,7 @@
 namespace hybrid::plugin {
 
 bool func_proc_video(FILTER_PROC_VIDEO* video);
+void clear_render_caches();
 
 FILTER_PLUGIN_TABLE filter_plugin_table = {
     FILTER_PLUGIN_TABLE::FLAG_VIDEO | FILTER_PLUGIN_TABLE::FLAG_INPUT,
@@ -34,7 +35,13 @@ FILTER_PLUGIN_TABLE filter_plugin_table = {
 };
 
 void on_clear_cache(EDIT_SECTION* /*edit*/) {
-    clear_all_cache();
+    // AviUtl2's host "clear cache" handler is for releasing in-memory
+    // caches; never delete generated MP4 files on disk here, and never
+    // let an exception cross back into the host.
+    try {
+        clear_render_caches();
+    } catch (...) {
+    }
 }
 
 void on_project_update(PROJECT_FILE* project) {
@@ -76,7 +83,9 @@ EXTERN_C __declspec(dllexport) void RegisterPlugin(HOST_APP_TABLE* host) {
         L"SceneMosh plugin (SceneMosh media object)");
     init_context(host);
     host->register_filter_plugin(&filter_plugin_table);
-    host->register_clear_cache_handler(&on_clear_cache);
+    if (host->register_clear_cache_handler != nullptr) {
+        host->register_clear_cache_handler(&on_clear_cache);
+    }
     if (host->register_project_load_handler != nullptr) {
         host->register_project_load_handler(&on_project_update);
     }

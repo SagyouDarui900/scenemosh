@@ -16,6 +16,8 @@
 
 namespace hybrid::plugin {
 
+void clear_render_caches();
+
 Context& context() {
     static Context instance;
     return instance;
@@ -321,8 +323,10 @@ ClearCacheResult clear_all_cache() {
     for (const auto& dir : dirs) {
         std::error_code ec;
         if (!std::filesystem::exists(dir, ec)) continue;
-        for (const auto& item : std::filesystem::directory_iterator(dir, ec)) {
-            const std::filesystem::path p = item.path();
+        for (auto it = std::filesystem::directory_iterator(dir, ec);
+             !ec && it != std::filesystem::directory_iterator();
+             it.increment(ec)) {
+            const std::filesystem::path p = it->path();
             if (p.extension() == L".mp4" || p.extension() == L".part" ||
                 p.stem().extension() == L".part") {
                 if (placed.count(placed_file_key(p)) != 0) {
@@ -377,6 +381,7 @@ ClearCacheResult clear_all_cache() {
             }
         }
     }
+    clear_render_caches();
     return res;
 }
 

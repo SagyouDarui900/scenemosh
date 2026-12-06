@@ -18,6 +18,8 @@
 
 namespace hybrid::plugin {
 
+void clear_render_caches();
+
 namespace {
 
 // ---------------------------------------------------------------------
@@ -435,11 +437,14 @@ void delete_cache_for_uid(const std::string& uid,
         }
         // Also sweep any leftovers starting with "<uid>-" (such as .part files or unregistered files)
         const std::string prefix = uid + "-";
-        for (const auto& item : std::filesystem::directory_iterator(dir, ec)) {
-            const std::string name = item.path().filename().string();
+        for (auto it = std::filesystem::directory_iterator(dir, ec);
+             !ec && it != std::filesystem::directory_iterator();
+             it.increment(ec)) {
+            const std::string name =
+                wide_to_utf8(it->path().filename().wstring());
             if (name.rfind(prefix, 0) == 0) {
                 std::error_code rec;
-                if (std::filesystem::remove(item.path(), rec)) {
+                if (std::filesystem::remove(it->path(), rec)) {
                     ++removed;
                 } else if (rec) {
                     ++locked;
@@ -447,6 +452,7 @@ void delete_cache_for_uid(const std::string& uid,
             }
         }
     }
+    clear_render_caches();
 
     if (locked > 0) {
         log_warning(&sdk_logger(), format_string("deleted %zu cache file(s) for %s (%zu file(s) in use by AviUtl2)",
@@ -589,7 +595,8 @@ void on_delete_unused_button(EDIT_SECTION* edit) {
 
         for (const CacheEntry& entry : entries) {
             bool is_directly_used = false;
-            const std::string filename = entry.path.filename().string();
+            const std::string filename =
+                wide_to_utf8(entry.path.filename().wstring());
             if (!timeline_aliases.empty() &&
                 timeline_aliases.find(filename) != std::string::npos) {
                 // Placed clip on timeline directly referencing this MP4
@@ -639,9 +646,10 @@ void on_delete_unused_button(EDIT_SECTION* edit) {
         const bool generator_busy =
             ctx.generator != nullptr && ctx.generator->busy();
         if (!generator_busy) {
-            for (const auto& item :
-                 std::filesystem::directory_iterator(cache_dir, ec)) {
-                const std::filesystem::path p = item.path();
+            for (auto it = std::filesystem::directory_iterator(cache_dir, ec);
+                 !ec && it != std::filesystem::directory_iterator();
+                 it.increment(ec)) {
+                const std::filesystem::path p = it->path();
                 if (p.extension() == L".mp4" && p.stem().extension() == L".part") {
                     std::error_code rec;
                     if (std::filesystem::remove(p, rec)) {
@@ -653,6 +661,7 @@ void on_delete_unused_button(EDIT_SECTION* edit) {
             }
         }
     }
+    clear_render_caches();
 
     if (locked > 0) {
         log_warning(&sdk_logger(),

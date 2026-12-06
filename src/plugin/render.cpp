@@ -77,6 +77,20 @@ MarkerCache<PIXEL_RGBA>& marker_cache() {
     return cache;
 }
 
+struct GlitchLookupCache {
+    std::mutex mutex;
+    bool valid = false;
+    Settings settings;
+    std::string ffgac_version;
+    std::string ffedit_version;
+    std::filesystem::path path;
+};
+
+GlitchLookupCache& glitch_lookup_cache() {
+    static GlitchLookupCache cache;
+    return cache;
+}
+
 // Snapshot the current item values. The interval comes from the
 // object itself (scene-relative frames); fps and size from the scene.
 Settings render_settings(const SCENE_INFO& scene, const OBJECT_INFO& object,
@@ -149,15 +163,7 @@ std::filesystem::path find_glitch_file(const Settings& settings) {
         ffedit_version = ctx.ffedit_version;
     }
 
-    struct LookupCache {
-        std::mutex mutex;
-        bool valid = false;
-        Settings settings;
-        std::string ffgac_version;
-        std::string ffedit_version;
-        std::filesystem::path path;
-    };
-    static LookupCache cache;
+    GlitchLookupCache& cache = glitch_lookup_cache();
     {
         std::lock_guard<std::mutex> lock(cache.mutex);
         if (cache.valid && cache.ffgac_version == ffgac_version &&
@@ -206,13 +212,14 @@ bool apply_cache_frame(FILTER_PROC_VIDEO* video,
         file.wstring().c_str(), 0, local_frame);
     if (!image) {
         log_error(&sdk_logger(), format_string("apply_cache: get_video_file_cache returned null for frame %d of %s",
-                                              local_frame, file.filename().string().c_str()));
+                                              local_frame, wide_to_utf8(file.filename().wstring()).c_str()));
         return false;
     }
     const int width = image.width;
     const int height = image.height;
-    if (width <= 0 || height <= 0 || image.buffer == nullptr) {
-        log_error(&sdk_logger(), format_string("apply_cache: invalid image dimensions %dx%d or null buffer", width, height));
+    if (width <= 0 || height <= 0 || image.pitch <= 0 ||
+        image.buffer == nullptr) {
+        log_error(&sdk_logger(), format_string("apply_cache: invalid image dimensions %dx%d (pitch=%d) or null buffer", width, height, image.pitch));
         return false;
     }
 
@@ -223,6 +230,7 @@ bool apply_cache_frame(FILTER_PROC_VIDEO* video,
         if (image.pitch == width * 4) {
             src_rgba = static_cast<const PIXEL_RGBA*>(image.buffer);
         } else {
+            if (image.pitch < width * 4) return false;
             rgba_buffer.resize(static_cast<std::size_t>(width) * height);
             const auto* src = static_cast<const std::uint8_t*>(image.buffer);
             for (int y = 0; y < height; ++y) {
@@ -234,6 +242,8 @@ bool apply_cache_frame(FILTER_PROC_VIDEO* video,
         }
     } else if (image.format == INPUT_PIXEL_FORMAT::BGRA ||
                image.format == INPUT_PIXEL_FORMAT::BGR) {
+        const int bpp = (image.format == INPUT_PIXEL_FORMAT::BGRA) ? 4 : 3;
+        if (image.pitch < width * bpp) return false;
         rgba_buffer.resize(static_cast<std::size_t>(width) * height);
         const auto* src = static_cast<const std::uint8_t*>(image.buffer);
         for (int y = 0; y < height; ++y) {
@@ -241,20 +251,21 @@ bool apply_cache_frame(FILTER_PROC_VIDEO* video,
                 src + static_cast<std::size_t>(y) * image.pitch;
             for (int x = 0; x < width; ++x) {
                 PIXEL_RGBA px{};
-                px.b = row[x * 4 + 0];
-                px.g = row[x * 4 + 1];
-                px.r = row[x * 4 + 2];
-                px.a = (image.format == INPUT_PIXEL_FORMAT::BGRA) ? row[x * 4 + 3] : 255;
+                px.b = row[x * bpp + 0];
+                px.g = row[x * bpp + 1];
+                px.r = row[x * bpp + 2];
+                px.a = (bpp == 4) ? row[x * 4 + 3] : 255;
                 rgba_buffer[static_cast<std::size_t>(y) * width + x] = px;
             }
         }
         src_rgba = rgba_buffer.data();
     } else if (image.format == INPUT_PIXEL_FORMAT::YUY2) {
+        if (image.pitch < ((width + 1) / 2) * 4) return false;
         rgba_buffer.resize(static_cast<std::size_t>(width) * height);
         const auto* src = static_cast<const std::uint8_t*>(image.buffer);
         for (int y = 0; y < height; ++y) {
             const std::uint8_t* row = src + static_cast<std::size_t>(y) * image.pitch;
-            for (int x = 0; x < width; x += 2) {
+            for (int x = 0; x + 1 < width; x += 2) {
                 int y0 = row[x * 2 + 0];
                 int u  = row[x * 2 + 1] - 128;
                 int y1 = row[x * 2 + 2];
@@ -308,6 +319,16 @@ bool apply_cache_frame(FILTER_PROC_VIDEO* video,
 }
 
 } // namespace
+
+void clear_render_caches() {
+    {
+        GlitchLookupCache& cache = glitch_lookup_cache();
+        std::lock_guard<std::mutex> lock(cache.mutex);
+        cache.valid = false;
+        cache.path.clear();
+    }
+    marker_cache().clear();
+}
 
 // Fallback uid for an effect id, stable across frames (L8):
 // make_uid() returns a different uid on every call, so calling it

@@ -36,6 +36,13 @@ public:
         return buffer_;
     }
 
+    void clear() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        width_ = 0;
+        height_ = 0;
+        buffer_.reset();
+    }
+
 private:
     std::mutex mutex_;
     int width_ = 0;
