@@ -9,6 +9,7 @@
 #include <mutex>
 #include <unordered_set>
 
+#include "context.hpp"
 #include "frame_fit.hpp"
 
 namespace hybrid::plugin {
@@ -300,6 +301,14 @@ bool ScreenSourceReader::read_frame(std::int64_t index,
                                     std::span<std::uint8_t> rgba) {
     if (edit_ == nullptr || index < 0 || index >= frame_count_) return false;
     const int scene_frame = static_cast<int>(base_frame_ + index);
+
+    struct CaptureGuard {
+        std::atomic<int>& counter;
+        explicit CaptureGuard(std::atomic<int>& c) : counter(c) {
+            counter.fetch_add(1);
+        }
+        ~CaptureGuard() { counter.fetch_sub(1); }
+    } capture_guard(context().active_screen_captures);
 
     auto state = std::make_shared<RenderRequest>();
     auto* holder = new std::shared_ptr<RenderRequest>(state);

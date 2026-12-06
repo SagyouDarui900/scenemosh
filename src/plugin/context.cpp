@@ -348,6 +348,35 @@ ClearCacheResult clear_all_cache() {
         log_info(&sdk_logger(), format_string("cache cleared: %zu file(s) removed (%zu placed file(s) kept)",
                                               res.removed, res.kept));
     }
+    // Prune entries from placed_files.txt whose files no longer exist on disk
+    // so the list does not grow unboundedly across sessions.
+    {
+        const std::filesystem::path list_path = placed_files_path();
+        std::ifstream in(list_path);
+        if (in) {
+            std::vector<std::string> kept_lines;
+            bool pruned = false;
+            std::string line;
+            while (std::getline(in, line)) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (line.empty()) continue;
+                std::error_code ec;
+                if (std::filesystem::exists(
+                        std::filesystem::path(utf8_to_wide(line)), ec)) {
+                    kept_lines.push_back(std::move(line));
+                } else {
+                    pruned = true;
+                }
+            }
+            in.close();
+            if (pruned) {
+                std::ofstream out(list_path, std::ios::trunc);
+                for (const std::string& l : kept_lines) {
+                    out << l << '\n';
+                }
+            }
+        }
+    }
     return res;
 }
 

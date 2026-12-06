@@ -118,6 +118,20 @@ Settings render_settings(const SCENE_INFO& scene, const OBJECT_INFO& object,
     return s;
 }
 
+bool same_lookup_key(const Settings& a, const Settings& b) {
+    return a.uid == b.uid && a.ref_mode == b.ref_mode &&
+           a.ref_layer == b.ref_layer && a.frame_offset == b.frame_offset &&
+           a.preset == b.preset && a.strength == b.strength &&
+           a.seed == b.seed && a.angle == b.angle &&
+           a.suppress_iframe == b.suppress_iframe &&
+           a.cache_dir == b.cache_dir && a.width == b.width &&
+           a.height == b.height && a.fps_num == b.fps_num &&
+           a.fps_den == b.fps_den &&
+           a.interval.start_frame == b.interval.start_frame &&
+           a.interval.end_frame == b.interval.end_frame &&
+           a.cut_offset == b.cut_offset;
+}
+
 // First finished glitch cache file for these settings, generations
 // 0..7. Empty when nothing was generated yet.
 std::filesystem::path find_glitch_file(const Settings& settings) {
@@ -134,6 +148,29 @@ std::filesystem::path find_glitch_file(const Settings& settings) {
         ffgac_version = ctx.ffgac_version;
         ffedit_version = ctx.ffedit_version;
     }
+
+    struct LookupCache {
+        std::mutex mutex;
+        bool valid = false;
+        Settings settings;
+        std::string ffgac_version;
+        std::string ffedit_version;
+        std::filesystem::path path;
+    };
+    static LookupCache cache;
+    {
+        std::lock_guard<std::mutex> lock(cache.mutex);
+        if (cache.valid && cache.ffgac_version == ffgac_version &&
+            cache.ffedit_version == ffedit_version &&
+            same_lookup_key(cache.settings, settings)) {
+            std::error_code ec;
+            if (std::filesystem::exists(cache.path, ec)) {
+                return cache.path;
+            }
+            cache.valid = false;
+        }
+    }
+
     const std::string src_hash = compute_src_hash(settings, ffgac_version);
     CacheIndex index(settings.cache_dir);
     for (int gen = 0; gen < kMaxGeneration; ++gen) {
@@ -143,7 +180,15 @@ std::filesystem::path find_glitch_file(const Settings& settings) {
         const std::filesystem::path p =
             index.glitch_path(settings.uid, src_hash, hash, gen);
         std::error_code ec;
-        if (std::filesystem::exists(p, ec)) return p;
+        if (std::filesystem::exists(p, ec)) {
+            std::lock_guard<std::mutex> lock(cache.mutex);
+            cache.valid = true;
+            cache.settings = settings;
+            cache.ffgac_version = ffgac_version;
+            cache.ffedit_version = ffedit_version;
+            cache.path = p;
+            return p;
+        }
     }
     return {};
 }
@@ -350,7 +395,8 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
         }
     }
 
-    if (show_marker_item.value) {
+    if (show_marker_item.value &&
+        context().active_screen_captures.load() == 0) {
         const int width = object.width > 0 ? object.width : scene.width;
         const int height = object.height > 0 ? object.height : scene.height;
         // The shared_ptr keeps the cached pixels alive while

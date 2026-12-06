@@ -1370,7 +1370,7 @@ HWND create_panel_window(HOST_APP_TABLE* host, HINSTANCE instance) {
     if (!class_registered) {
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);
-        wc.style = CS_HREDRAW | CS_VREDRAW;
+        wc.style = 0;
         wc.lpfnWndProc = &panel_wnd_proc;
         wc.hInstance = instance;
         // IDC_ARROW is MAKEINTRESOURCEA; the wide call needs the

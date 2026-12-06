@@ -70,6 +70,10 @@ struct Context {
     // would crash at DLL unload).
     std::atomic<bool> shutting_down{false};
 
+    // Number of ScreenSourceReader::read_frame calls currently in flight.
+    // Used by render.cpp to suppress the ungenerated marker during capture.
+    std::atomic<int> active_screen_captures{0};
+
     // Full path to the loaded .aup2 project file, or empty if unsaved.
     std::wstring project_path;
 };

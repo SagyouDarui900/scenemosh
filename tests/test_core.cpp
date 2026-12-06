@@ -854,9 +854,21 @@ TEST_CASE("marker_cache: reused while size is unchanged (F2)") {
 namespace {
 
 std::optional<FFglitchPaths> integration_tools() {
+#ifdef _WIN32
+    char* raw = nullptr;
+    std::size_t len = 0;
+    if (_dupenv_s(&raw, &len, "HYBRID_FFGLITCH_DIR") != 0 || raw == nullptr) {
+        return std::nullopt;
+    }
+    const std::string dir(raw);
+    std::free(raw);
+    if (dir.empty()) return std::nullopt;
+    return find_ffglitch(dir);
+#else
     const char* dir = std::getenv("HYBRID_FFGLITCH_DIR");
     if (dir == nullptr || dir[0] == '\0') return std::nullopt;
     return find_ffglitch(dir);
+#endif
 }
 
 // Frames with a shifting checkerboard, so motion vectors exist
