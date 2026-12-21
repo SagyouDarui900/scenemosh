@@ -15,7 +15,7 @@ It does not contain code copied from utl2glitch or from datamosh.aux2.
 - File: `vendor/aviutl2_sdk/` (`plugin2.h`, `filter2.h`, `cache2.h`,
   `logger2.h`, `config2.h`, `input2.h`, `module2.h`, `output2.h`,
   `license.txt`, `SOURCE.md`)
-- License: MIT, Copyright (c) 2025 Kenkun.
+- License: MIT, Copyright (c) 2025 ＫＥＮくん.
 - The headers are copied unchanged, with `license.txt` intact.
 - Source: https://github.com/aviutl2/aviutl2_sdk_mirror,
   commit 9497997988394f73db8d855ba3352cacc486f90d, retrieved 2026-08-27.
