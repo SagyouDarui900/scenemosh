@@ -667,7 +667,12 @@ void on_delete_unused_button(EDIT_SECTION* edit) {
                  !ec && it != std::filesystem::directory_iterator();
                  it.increment(ec)) {
                 const std::filesystem::path p = it->path();
-                if (p.extension() == L".mp4" && p.stem().extension() == L".part") {
+                const std::wstring fname = p.filename().wstring();
+                const bool is_part_js =
+                    fname.size() > 12 &&
+                    fname.compare(fname.size() - 12, 12, L".part.mp4.js") == 0;
+                if ((p.extension() == L".mp4" && p.stem().extension() == L".part") ||
+                    is_part_js) {
                     std::error_code rec;
                     if (std::filesystem::remove(p, rec)) {
                         ++removed;

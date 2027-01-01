@@ -348,8 +348,12 @@ ClearCacheResult clear_all_cache(const std::filesystem::path& extra_dir) {
              !ec && it != std::filesystem::directory_iterator();
              it.increment(ec)) {
             const std::filesystem::path p = it->path();
+            const std::wstring fname = p.filename().wstring();
+            const bool is_part_js =
+                fname.size() > 12 &&
+                fname.compare(fname.size() - 12, 12, L".part.mp4.js") == 0;
             if (p.extension() == L".mp4" || p.extension() == L".part" ||
-                p.stem().extension() == L".part") {
+                p.stem().extension() == L".part" || is_part_js) {
                 if (placed.count(placed_file_key(p)) != 0) {
                     ++res.kept;
                     continue;
@@ -376,6 +380,7 @@ ClearCacheResult clear_all_cache(const std::filesystem::path& extra_dir) {
     // Prune entries from placed_files.txt whose files no longer exist on disk
     // so the list does not grow unboundedly across sessions.
     {
+        std::lock_guard<std::mutex> lock(ctx.mutex);
         const std::filesystem::path list_path = placed_files_path();
         std::ifstream in(list_path);
         if (in) {
@@ -386,8 +391,11 @@ ClearCacheResult clear_all_cache(const std::filesystem::path& extra_dir) {
                 if (!line.empty() && line.back() == '\r') line.pop_back();
                 if (line.empty()) continue;
                 std::error_code ec;
-                if (std::filesystem::exists(
-                        std::filesystem::path(utf8_to_wide(line)), ec)) {
+                const bool exists = std::filesystem::exists(
+                    std::filesystem::path(utf8_to_wide(line)), ec);
+                // Keep the entry if exists() errored (e.g. disconnected drive
+                // or permission denied) so we never drop a valid record.
+                if (exists || ec) {
                     kept_lines.push_back(std::move(line));
                 } else {
                     pruned = true;
@@ -469,8 +477,16 @@ std::string placed_file_key(const std::filesystem::path& file) {
 void record_placed_file(const std::filesystem::path& file) {
     const std::string key = placed_file_key(file);
     if (key.empty()) return;
-    if (placed_file_set().count(key) != 0) return;
+    std::lock_guard<std::mutex> lock(context().mutex);
     const std::filesystem::path path = placed_files_path();
+    {
+        std::ifstream in(path);
+        std::string line;
+        while (std::getline(in, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line == key) return;
+        }
+    }
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(), ec);
     std::ofstream out(path, std::ios::app);
@@ -478,6 +494,7 @@ void record_placed_file(const std::filesystem::path& file) {
 }
 
 std::unordered_set<std::string> placed_file_set() {
+    std::lock_guard<std::mutex> lock(context().mutex);
     std::unordered_set<std::string> out;
     std::ifstream in(placed_files_path());
     std::string line;

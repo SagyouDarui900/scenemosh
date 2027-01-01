@@ -334,24 +334,19 @@ JobResult Generator::run_job(const Job& job) {
             compute_glitch_hash(settings, ffedit_version, generation);
         const std::filesystem::path export_final =
             cache.export_path(settings.uid, src_hash, glitch_hash);
-        if (std::filesystem::is_regular_file(export_final, ec)) {
-            // The export for this exact glitch already exists (written
-            // through ".part" + rename, so a finished file is whole):
-            // reuse it instead of running ffmpeg again. This is what
-            // makes a cache-hit job (H4) still report an export.
-            result.export_path = export_final;
-        } else {
-            const std::filesystem::path export_part = part_path(export_final);
-            std::string export_error;
-            if (!export_mp4(glitch_final, export_part, settings, job.ffmpeg_exe,
-                            logger_, export_error)) {
-                remove_part_quietly(export_part);
-                result.error = export_error;
-                return result;
-            }
-            if (!rename_part(export_part, export_final, result.error)) return result;
-            result.export_path = export_final;
+        // Always re-export when export_mp4 is requested so changes to
+        // ffmpeg_preset or crf are reflected (they are not part of
+        // glitch_hash so playback lookup stays compatible).
+        const std::filesystem::path export_part = part_path(export_final);
+        std::string export_error;
+        if (!export_mp4(glitch_final, export_part, settings, job.ffmpeg_exe,
+                        logger_, export_error)) {
+            remove_part_quietly(export_part);
+            result.error = export_error;
+            return result;
         }
+        if (!rename_part(export_part, export_final, result.error)) return result;
+        result.export_path = export_final;
     }
 
     report(1.0, "done");

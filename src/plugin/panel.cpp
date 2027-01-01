@@ -53,6 +53,7 @@
 #include "cut_detector.hpp"
 #include "cut_scan.hpp"
 #include "hash.hpp"
+#include "items.hpp"
 #include "presets.hpp"
 #include "process.hpp"
 #include "sdk_logger.hpp"
@@ -1029,7 +1030,11 @@ void on_place(HWND parent) {
 }
 
 void on_clear_cache(HWND parent) {
-    const ClearCacheResult res = clear_all_cache();
+    const std::filesystem::path extra_dir = resolve_cache_dir(
+        cache_folder_item.value == nullptr
+            ? std::wstring_view{}
+            : std::wstring_view(cache_folder_item.value));
+    const ClearCacheResult res = clear_all_cache(extra_dir);
     if (res.busy) {
         set_status(parent,
                    L"生成中のためキャッシュクリアを中止しました。生成が終わってから再度実行してください。");
