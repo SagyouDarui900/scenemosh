@@ -91,6 +91,9 @@ std::filesystem::path default_tools_dir() {
 
 void set_project_path(std::wstring_view path) {
     std::lock_guard<std::mutex> lock(context().mutex);
+    if (context().project_path != path) {
+        context().rejected_layers.clear();
+    }
     context().project_path = std::wstring(path);
 }
 
@@ -263,6 +266,8 @@ void ensure_tools_and_submit(Job job, std::filesystem::path tools_dir) {
             return;
         }
         std::vector<Job> queued;
+        bool drop_for_shutdown = false;
+        bool drop_for_cancel = false;
         {
             std::lock_guard<std::mutex> lock(ctx.mutex);
             ctx.tools = tools;
@@ -270,33 +275,39 @@ void ensure_tools_and_submit(Job job, std::filesystem::path tools_dir) {
                 detect_tool_version(tools->ffgac).value_or("unknown");
             ctx.ffedit_version =
                 detect_tool_version(tools->ffedit).value_or("unknown");
-            // M4: never create a Generator after shutdown began.
-            if (!ctx.shutting_down.load() && ctx.generator == nullptr) {
-                ctx.generator =
-                    std::make_unique<Generator>(*ctx.tools, &sdk_logger());
-            }
             queued.swap(ctx.queued_jobs);
             ctx.ensuring_tools.store(false);
+            // M4: never create or touch Generator after shutdown began.
+            // Submit while holding ctx.mutex so shutdown_context()
+            // cannot reset ctx.generator concurrently (Use-After-Free).
+            if (ctx.shutting_down.load()) {
+                drop_for_shutdown = true;
+            } else if (ctx.cancel_pending.load()) {
+                drop_for_cancel = true;
+            } else {
+                if (ctx.generator == nullptr) {
+                    ctx.generator =
+                        std::make_unique<Generator>(*ctx.tools, &sdk_logger());
+                }
+                ctx.generator->submit(std::move(job));
+                for (Job& q : queued) ctx.generator->submit(std::move(q));
+                queued.clear();
+            }
         }
-        // M4: shutdown may have begun while the tools were being
-        // prepared; drop the jobs instead of submitting them to a
-        // Generator nobody will join.
-        if (ctx.shutting_down.load() || ctx.generator == nullptr) {
+        if (drop_for_shutdown) {
             drop_job(job, true, "plugin is shutting down");
             for (Job& q : queued) drop_job(q, true, "plugin is shutting down");
             return;
         }
-        if (ctx.cancel_pending.load()) {
+        if (drop_for_cancel) {
             drop_job(job, true, "cancelled before start");
             for (Job& q : queued) drop_job(q, true, "cancelled before start");
             return;
         }
-        ctx.generator->submit(std::move(job));
-        for (Job& q : queued) ctx.generator->submit(std::move(q));
     }).detach();
 }
 
-ClearCacheResult clear_all_cache() {
+ClearCacheResult clear_all_cache(const std::filesystem::path& extra_dir) {
     Context& ctx = context();
     ClearCacheResult res;
     {
@@ -319,6 +330,16 @@ ClearCacheResult clear_all_cache() {
     const std::filesystem::path proj_cache = resolve_cache_dir({});
     if (proj_cache != dirs.front()) {
         dirs.push_back(proj_cache);
+    }
+    if (!extra_dir.empty()) {
+        bool already = false;
+        for (const auto& d : dirs) {
+            if (d == extra_dir) {
+                already = true;
+                break;
+            }
+        }
+        if (!already) dirs.push_back(extra_dir);
     }
     for (const auto& dir : dirs) {
         std::error_code ec;
@@ -385,8 +406,9 @@ ClearCacheResult clear_all_cache() {
     return res;
 }
 
-void refresh_tool_versions_once() {
+void refresh_tool_versions_once(bool async) {
     Context& ctx = context();
+    if (ctx.shutting_down.load()) return;
     std::optional<FFglitchPaths> tools;
     {
         std::lock_guard<std::mutex> lock(ctx.mutex);
@@ -401,18 +423,29 @@ void refresh_tool_versions_once() {
         if (!tools.has_value()) return; // nothing to detect from yet
         ctx.version_detection_attempted = true;
     }
+    auto run_detect = [tools]() {
+        Context& c = context();
+        if (c.shutting_down.load()) return;
+        const std::string ffgac =
+            detect_tool_version(tools->ffgac).value_or("unknown");
+        const std::string ffedit =
+            detect_tool_version(tools->ffedit).value_or("unknown");
+        if (c.shutting_down.load()) return;
+        {
+            std::lock_guard<std::mutex> lock(c.mutex);
+            if (!c.tools.has_value()) c.tools = tools;
+            c.ffgac_version = ffgac;
+            c.ffedit_version = ffedit;
+        }
+        clear_render_caches();
+    };
+    if (async) {
+        std::thread(std::move(run_detect)).detach();
+        return;
+    }
     // Detect without the mutex held: each call spawns a process
     // (up to 5 s). This runs at most once per session.
-    const std::string ffgac =
-        detect_tool_version(tools->ffgac).value_or("unknown");
-    const std::string ffedit =
-        detect_tool_version(tools->ffedit).value_or("unknown");
-    {
-        std::lock_guard<std::mutex> lock(ctx.mutex);
-        if (!ctx.tools.has_value()) ctx.tools = tools;
-        ctx.ffgac_version = ffgac;
-        ctx.ffedit_version = ffedit;
-    }
+    run_detect();
 }
 
 std::filesystem::path placed_files_path() {

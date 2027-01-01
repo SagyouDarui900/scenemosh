@@ -146,12 +146,12 @@ std::string common_preamble(PresetId preset, int strength, std::uint32_t seed) {
           "  });\n"
           "}\n";
     js << "function grid_at(grid, y, x, i){\n"
-          "  if (!grid || y >= grid.length) return null;\n"
+          "  if (!grid || y < 0 || y >= grid.length) return null;\n"
           "  var row = grid[y];\n"
-          "  if (!row || x >= row.length) return null;\n"
+          "  if (!row || x < 0 || x >= row.length) return null;\n"
           "  var cell = row[x];\n"
           "  if (cell === null || cell === undefined) return null;\n"
-          "  if (Array.isArray(cell)) return (i < cell.length) ? cell[i] : null;\n"
+          "  if (Array.isArray(cell)) return (i >= 0 && i < cell.length) ? cell[i] : null;\n"
           "  return (i === 0) ? cell : null;\n"
           "}\n";
     return js.str();

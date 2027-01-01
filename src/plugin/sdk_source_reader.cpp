@@ -69,9 +69,14 @@ void on_rendering_done(void* param, int /*frame*/, const void* buffer,
         // the host must not ask for a gigantic buffer here, on the
         // host's event thread, where bad_alloc would kill the host.
         constexpr int kMaxRenderDimension = 16384; // same cap as Settings
-        state->ok = buffer != nullptr && width > 0 && height > 0 &&
-                    width <= kMaxRenderDimension &&
-                    height <= kMaxRenderDimension;
+        const bool valid_dims = buffer != nullptr && width > 0 && height > 0 &&
+                                width <= kMaxRenderDimension &&
+                                height <= kMaxRenderDimension;
+        const bool valid_pitch =
+            valid_dims &&
+            static_cast<std::int64_t>(pitch) >=
+                static_cast<std::int64_t>(width) * 4;
+        state->ok = valid_pitch;
         state->width = width;
         state->height = height;
         if (state->ok) {
@@ -147,37 +152,6 @@ bool wait_for_render(const std::shared_ptr<RenderRequest>& state,
     return true;
 }
 
-bool wait_request(const std::shared_ptr<RenderRequest>& state,
-                  std::chrono::seconds timeout, std::span<std::uint8_t> rgba,
-                  int width, int height, ILogger* logger,
-                  const char* what, int scene_frame) {
-    int rendered_w = 0;
-    int rendered_h = 0;
-    if (!wait_for_render(state, timeout, logger, what, scene_frame, rendered_w,
-                         rendered_h)) {
-        return false;
-    }
-    if (rendered_w != width || rendered_h != height) {
-        // Both sizes are logged: the mismatch is usually a clip
-        // whose resolution differs from the scene, and the numbers
-        // tell which side is which.
-        log_error(logger, std::string(what) + ": rendered size " +
-                              std::to_string(rendered_w) + "x" +
-                              std::to_string(rendered_h) +
-                              " does not match the expected " +
-                              std::to_string(width) + "x" +
-                              std::to_string(height));
-        return false;
-    }
-    if (rgba.size() <
-        static_cast<std::size_t>(width) * height * 4) {
-        log_error(logger, std::string(what) + ": output buffer too small");
-        return false;
-    }
-    std::memcpy(rgba.data(), state->rgba.data(), state->rgba.size());
-    return true;
-}
-
 // Issue one rendering_object_video request for the object. On success
 // the state is filled by the callback (which owns the holder); on
 // rejection the holder is deleted here.
@@ -218,8 +192,13 @@ LayerSourceReader::LayerSourceReader(EDIT_HANDLE* edit, int layer,
 bool LayerSourceReader::read_frame(std::int64_t index,
                                    std::span<std::uint8_t> rgba) {
     if (edit_ == nullptr || index < 0 || index >= frame_count_) return false;
+    const std::int64_t raw_frame = base_frame_ + index;
+    if (raw_frame < 0) {
+        fill_black(rgba);
+        return true;
+    }
     const int scene_frame =
-        static_cast<int>(base_frame_ + index); // frames fit in int here
+        static_cast<int>(raw_frame); // frames fit in int here
     if (rgba.size() <
         static_cast<std::size_t>(width_) * height_ * 4) {
         log_error(logger_, "layer render: output buffer too small");
@@ -300,7 +279,17 @@ ScreenSourceReader::ScreenSourceReader(EDIT_HANDLE* edit,
 bool ScreenSourceReader::read_frame(std::int64_t index,
                                     std::span<std::uint8_t> rgba) {
     if (edit_ == nullptr || index < 0 || index >= frame_count_) return false;
-    const int scene_frame = static_cast<int>(base_frame_ + index);
+    if (rgba.size() <
+        static_cast<std::size_t>(width_) * height_ * 4) {
+        log_error(logger_, "screen render: output buffer too small");
+        return false;
+    }
+    const std::int64_t raw_frame = base_frame_ + index;
+    if (raw_frame < 0) {
+        fill_black(rgba);
+        return true;
+    }
+    const int scene_frame = static_cast<int>(raw_frame);
 
     struct CaptureGuard {
         std::atomic<int>& counter;
@@ -321,8 +310,19 @@ bool ScreenSourceReader::read_frame(std::int64_t index,
         log_error(logger_, "screen render: rendering request rejected");
         return false;
     }
-    return wait_request(state, kScreenTimeout, rgba, width_, height_, logger_,
-                        "screen render", scene_frame);
+    int rendered_w = 0;
+    int rendered_h = 0;
+    if (!wait_for_render(state, kScreenTimeout, logger_, "screen render",
+                         scene_frame, rendered_w, rendered_h)) {
+        return false;
+    }
+    if (rendered_w == width_ && rendered_h == height_) {
+        std::memcpy(rgba.data(), state->rgba.data(), state->rgba.size());
+        return true;
+    }
+    fit_frame_bilinear(state->rgba, rendered_w, rendered_h, rgba, width_,
+                       height_);
+    return true;
 }
 
 namespace {
@@ -347,6 +347,7 @@ void scan_framebuffer(void* param, EDIT_SECTION* edit) {
         OBJECT_HANDLE object = edit->find_object(scan->layer, frame);
         if (object == nullptr) break;
         const OBJECT_LAYER_FRAME lf = edit->get_object_layer_frame(object);
+        if (lf.start > scan->end_frame) break;
         if (lf.end < frame) break;
         const int count = edit->get_effect_list(object, nullptr, 0);
         if (count > 0) {

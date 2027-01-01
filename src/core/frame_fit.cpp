@@ -23,7 +23,7 @@ void fit_frame_centered(std::span<const std::uint8_t> src, int src_width,
     if (src.size() < src_bytes || dst.size() < dst_bytes) return;
 
     // Black background (opaque).
-    for (std::size_t i = 0; i + 4 <= dst.size(); i += 4) {
+    for (std::size_t i = 0; i + 4 <= dst_bytes; i += 4) {
         dst[i + 0] = 0;
         dst[i + 1] = 0;
         dst[i + 2] = 0;
@@ -83,7 +83,7 @@ void fit_frame_bilinear(std::span<const std::uint8_t> src, int src_width,
 
     if (off_x > 0 || off_y > 0 || scaled_w < dst_width ||
         scaled_h < dst_height) {
-        for (std::size_t i = 0; i + 4 <= dst.size(); i += 4) {
+        for (std::size_t i = 0; i + 4 <= dst_bytes; i += 4) {
             dst[i + 0] = 0;
             dst[i + 1] = 0;
             dst[i + 2] = 0;

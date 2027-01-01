@@ -10,6 +10,7 @@
 #include "hash.hpp"
 #include "mp4_exporter.hpp"
 #include "presets.hpp"
+#include "process.hpp"
 
 namespace hybrid {
 
@@ -150,11 +151,16 @@ bool rename_part(const std::filesystem::path& part,
     std::error_code ec;
     std::filesystem::rename(part, final_path, ec);
     if (ec) {
-        error = "rename failed: " + part.string() + " -> " + final_path.string() +
-                ": " + ec.message();
+        error = "rename failed: " + path_to_utf8(part) + " -> " +
+                path_to_utf8(final_path) + ": " + ec.message();
         return false;
     }
     return true;
+}
+
+void remove_part_quietly(const std::filesystem::path& part) {
+    std::error_code ec;
+    std::filesystem::remove(part, ec);
 }
 
 } // namespace
@@ -243,6 +249,7 @@ JobResult Generator::run_job(const Job& job) {
             },
             [this] { return cancel_.load(); });
         if (!enc.ok) {
+            remove_part_quietly(src_part);
             if (cancel_) {
                 result.cancelled = true;
                 result.error = "cancelled during encode";
@@ -252,6 +259,7 @@ JobResult Generator::run_job(const Job& job) {
             return result;
         }
         if (cancel_) {
+            remove_part_quietly(src_part);
             result.cancelled = true;
             result.error = "cancelled during encode";
             return result;
@@ -266,6 +274,7 @@ JobResult Generator::run_job(const Job& job) {
     // (design doc section 9), so each attempt has its own file name.
     result.stage = "glitch";
     std::filesystem::path glitch_final;
+    bool glitch_cache_hit = false;
     int generation = 0;
     for (; generation < kMaxGeneration; ++generation) {
         const std::string glitch_hash =
@@ -280,9 +289,10 @@ JobResult Generator::run_job(const Job& job) {
             // export requested for this job must still be produced
             // even when the glitch file itself is a cache hit.
             glitch_final = candidate;
+            glitch_cache_hit = true;
             result.generation = generation;
             result.glitch_path = glitch_final;
-            report(1.0, "glitch");
+            report(0.9, "glitch");
             break;
         }
         if (std::filesystem::is_regular_file(candidate, ec) && !can_replace(candidate)) {
@@ -291,11 +301,13 @@ JobResult Generator::run_job(const Job& job) {
         const std::filesystem::path glitch_part = part_path(candidate);
         EncodeResult app = apply_glitch(src_final, settings, tools_, glitch_part, logger_);
         if (cancel_) {
+            remove_part_quietly(glitch_part);
             result.cancelled = true;
             result.error = "cancelled during glitch";
             return result;
         }
         if (!app.ok) {
+            remove_part_quietly(glitch_part);
             result.error = app.error;
             return result;
         }
@@ -309,7 +321,7 @@ JobResult Generator::run_job(const Job& job) {
         return result;
     }
     result.glitch_path = glitch_final;
-    report(0.9, "glitch");
+    if (!glitch_cache_hit) report(0.9, "glitch");
 
     // Stage 3 (optional): libx264 MP4 export.
     if (settings.export_mp4) {
@@ -333,6 +345,7 @@ JobResult Generator::run_job(const Job& job) {
             std::string export_error;
             if (!export_mp4(glitch_final, export_part, settings, job.ffmpeg_exe,
                             logger_, export_error)) {
+                remove_part_quietly(export_part);
                 result.error = export_error;
                 return result;
             }

@@ -42,6 +42,17 @@ public:
     }
 };
 
+// Convert a filesystem path to UTF-8 (safe for non-ASCII paths on Windows,
+// unlike path::string() which uses the active ANSI code page).
+inline std::string path_to_utf8(const std::filesystem::path& path) {
+    try {
+        const std::u8string u8 = path.u8string();
+        return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+    } catch (...) {
+        return {};
+    }
+}
+
 // Show a console window for child processes (ffgac / ffedit / ffmpeg)
 // on Windows. Off by default (CREATE_NO_WINDOW). The panel's
 // "console" checkbox toggles this so the user can watch the tools run.

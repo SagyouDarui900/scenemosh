@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstring>
 #include <unordered_set>
 
@@ -181,6 +182,11 @@ std::int64_t media_after_frames() {
         static_cast<std::int64_t>(after_frames_item.value));
 }
 
+std::int64_t media_actual_before_frames(const OBJECT_INFO& object) {
+    const std::int64_t start = std::max<std::int64_t>(0, object.frame_s);
+    return std::min<std::int64_t>(start, media_before_frames());
+}
+
 Interval media_object_interval(const OBJECT_INFO& object) {
     Interval in;
     in.start_frame =
@@ -224,7 +230,7 @@ Settings build_settings(const EDIT_INFO& info, const OBJECT_INFO& object,
     s.fps_num = info.rate;
     s.fps_den = info.scale;
     s.interval = media_object_interval(object);
-    const std::int64_t before = media_before_frames();
+    const std::int64_t before = media_actual_before_frames(object);
     s.cut_offset = (before > 0) ? before : -1;
     s.normalize();
     return s;
@@ -388,7 +394,7 @@ void submit_generation(EDIT_SECTION* edit, bool glitch_only) {
         if (result.ok) {
             log_info(&sdk_logger(),
                      "generation done: " +
-                         result.glitch_path.string() +
+                         wide_to_utf8(result.glitch_path.wstring()) +
                          " (move the cursor to refresh the preview)");
         } else if (result.cancelled) {
             log_info(&sdk_logger(), "generation cancelled");
@@ -491,21 +497,29 @@ void on_delete_cache_button(EDIT_SECTION* edit) {
         LPCSTR alias = edit->get_object_alias(object);
         if (alias != nullptr) {
             std::string alias_str(alias);
-            // Search for panel- or ffglitch-
+            std::string alias_lower = alias_str;
+            for (char& c : alias_lower) {
+                c = static_cast<char>(
+                    std::tolower(static_cast<unsigned char>(c)));
+            }
+            // Search all occurrences of panel- or ffglitch- (a parent folder
+            // name might contain the same substring).
             for (const std::string prefix : {"panel-", "ffglitch-"}) {
-                std::size_t pos = alias_str.find(prefix);
-                if (pos != std::string::npos) {
-                    // Extract uid from filename: format is <uid>-<srcHash>-...
-                    // Check characters until we hit the 16-hex hash
-                    std::size_t dot_mp4 = alias_str.find(".mp4", pos);
+                std::size_t search_from = 0;
+                while (true) {
+                    const std::size_t pos = alias_lower.find(prefix, search_from);
+                    if (pos == std::string::npos) break;
+                    const std::size_t dot_mp4 = alias_lower.find(".mp4", pos);
                     if (dot_mp4 != std::string::npos) {
-                        std::string full_name = alias_str.substr(pos, dot_mp4 - pos);
+                        const std::string full_name =
+                            alias_str.substr(pos, dot_mp4 - pos);
                         auto parsed = parse_cache_filename(full_name + ".mp4");
                         if (parsed.has_value()) {
                             uid = parsed->uid;
                             break;
                         }
                     }
+                    search_from = pos + prefix.size();
                 }
                 if (!uid.empty()) break;
             }
@@ -557,7 +571,7 @@ void on_delete_unused_button(EDIT_SECTION* edit) {
         for (int layer = 0; layer <= max_layer; ++layer) {
             int frame = 0;
             int walked = 0;
-            while (walked < 10000) {
+            while (walked < 100000) {
                 ++walked;
                 OBJECT_HANDLE object = edit->find_object(layer, frame);
                 if (object == nullptr) break;
@@ -585,6 +599,11 @@ void on_delete_unused_button(EDIT_SECTION* edit) {
 
     std::size_t removed = 0;
     std::size_t locked = 0;
+    bool generator_busy = false;
+    {
+        std::lock_guard<std::mutex> lock(ctx.mutex);
+        generator_busy = ctx.generator != nullptr && ctx.generator->busy();
+    }
 
     for (const auto& cache_dir : dirs) {
         std::error_code ec;
@@ -643,8 +662,6 @@ void on_delete_unused_button(EDIT_SECTION* edit) {
         // Clean up orphan .part files — but never while a generation
         // is running (L17): a job may be writing one right now, and
         // deleting it would fail the job.
-        const bool generator_busy =
-            ctx.generator != nullptr && ctx.generator->busy();
         if (!generator_busy) {
             for (auto it = std::filesystem::directory_iterator(cache_dir, ec);
                  !ec && it != std::filesystem::directory_iterator();
@@ -661,7 +678,9 @@ void on_delete_unused_button(EDIT_SECTION* edit) {
             }
         }
     }
-    clear_render_caches();
+    if (removed > 0) {
+        clear_render_caches();
+    }
 
     if (locked > 0) {
         log_warning(&sdk_logger(),

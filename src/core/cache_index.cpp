@@ -2,6 +2,8 @@
 
 #include "cache_index.hpp"
 
+#include "process.hpp"
+
 #include <algorithm>
 #include <set>
 
@@ -28,18 +30,18 @@ std::string export_filename(const std::string& uid,
 
 std::filesystem::path part_path(const std::filesystem::path& final_path) {
     std::filesystem::path p = final_path;
-    const std::string stem = p.stem().string();
-    p.replace_filename(stem + ".part" + p.extension().string());
+    const std::wstring stem = p.stem().wstring();
+    p.replace_filename(stem + L".part" + p.extension().wstring());
     return p;
 }
 
 std::filesystem::path strip_part(const std::filesystem::path& path) {
-    std::string name = path.filename().string();
-    const std::string suffix = ".part.mp4";
+    std::wstring name = path.filename().wstring();
+    const std::wstring suffix = L".part.mp4";
     if (name.size() > suffix.size() &&
         name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0) {
         name.erase(name.size() - suffix.size());
-        name += ".mp4";
+        name += L".mp4";
         std::filesystem::path p = path;
         p.replace_filename(name);
         return p;
@@ -72,12 +74,8 @@ bool ends_with(const std::string& s, const std::string& suffix) {
 } // namespace
 
 std::optional<CacheEntry> parse_cache_filename(const std::filesystem::path& path) {
-    std::string name;
-    try {
-        name = path.filename().string();
-    } catch (...) {
-        return std::nullopt;
-    }
+    std::string name = path_to_utf8(path.filename());
+    if (name.empty()) return std::nullopt;
     CacheEntry entry;
     entry.path = path;
 
@@ -124,8 +122,10 @@ std::optional<CacheEntry> parse_cache_filename(const std::filesystem::path& path
         const std::string part = stem.substr(last_dash + 1);
         if (part.size() >= 2 && part[0] == 'g') {
             try {
-                int g = std::stoi(part.substr(1));
-                if (g >= 1 && g < kMaxGeneration) {
+                const std::string digits = part.substr(1);
+                std::size_t consumed = 0;
+                const int g = std::stoi(digits, &consumed);
+                if (consumed == digits.size() && g >= 1 && g < kMaxGeneration) {
                     generation = g;
                     stem = stem.substr(0, last_dash);
                 }
@@ -176,7 +176,8 @@ std::vector<CacheEntry> CacheIndex::list() const {
     for (auto it = std::filesystem::directory_iterator(dir_, ec);
          !ec && it != std::filesystem::directory_iterator();
          it.increment(ec)) {
-        if (!it->is_regular_file(ec)) continue;
+        std::error_code file_ec;
+        if (!it->is_regular_file(file_ec) || file_ec) continue;
         if (auto entry = parse_cache_filename(it->path())) out.push_back(*entry);
     }
     std::sort(out.begin(), out.end(),
@@ -190,7 +191,8 @@ std::uint64_t CacheIndex::total_size_bytes() const {
     std::uint64_t total = 0;
     for (const CacheEntry& entry : list()) {
         std::error_code ec;
-        total += std::filesystem::file_size(entry.path, ec);
+        const auto sz = std::filesystem::file_size(entry.path, ec);
+        if (!ec) total += sz;
     }
     return total;
 }

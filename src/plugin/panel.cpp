@@ -149,6 +149,8 @@ struct SegmentEntry {
     // and error text, shown in the status line (design doc P5).
     std::string error;
     std::string stage;
+    // Preset used when generating this entry (-1 if not generated yet).
+    int preset_index = -1;
 };
 
 struct PanelState {
@@ -303,6 +305,7 @@ SegmentMode load_panel_segment_mode() {
     if (!in) return SegmentMode::CutCentred;
     std::string line;
     std::getline(in, line);
+    if (!line.empty() && line.back() == '\r') line.pop_back();
     if (line == "segment_mode=object") return SegmentMode::ObjectBased;
     return SegmentMode::CutCentred;
 }
@@ -332,18 +335,23 @@ void update_selection_summary(HWND parent);
 
 // Rebuild the list box from g_state.entries. UI thread only.
 void refresh_list(HWND parent) {
-    HWND list = GetDlgItem(parent, kIdSegmentList);
-    SendMessageW(list, LB_RESETCONTENT, 0, 0);
+    std::vector<std::wstring> lines;
     {
         std::lock_guard<std::mutex> lock(g_state.mutex);
+        lines.reserve(g_state.entries.size());
         for (std::size_t i = 0; i < g_state.entries.size(); ++i) {
-            const std::wstring line = entry_line(g_state.entries[i], static_cast<int>(i));
-            const LRESULT pos = SendMessageW(list, LB_ADDSTRING, 0,
-                                             reinterpret_cast<LPARAM>(line.c_str()));
-            if (pos >= 0) {
-                SendMessageW(list, LB_SETITEMDATA, static_cast<WPARAM>(pos),
-                             static_cast<LPARAM>(i));
-            }
+            lines.push_back(
+                entry_line(g_state.entries[i], static_cast<int>(i)));
+        }
+    }
+    HWND list = GetDlgItem(parent, kIdSegmentList);
+    SendMessageW(list, LB_RESETCONTENT, 0, 0);
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        const LRESULT pos = SendMessageW(
+            list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(lines[i].c_str()));
+        if (pos >= 0) {
+            SendMessageW(list, LB_SETITEMDATA, static_cast<WPARAM>(pos),
+                         static_cast<LPARAM>(i));
         }
     }
     update_selection_summary(parent);
@@ -605,10 +613,13 @@ void place_entries(HWND parent, const std::vector<int>& indices,
         req.source_layer = target_layer;
         req.start_frame = static_cast<int>(p.entry.segment.start_frame);
         req.frame_count = static_cast<int>(p.entry.segment.frame_count());
+        const int used_preset =
+            (p.entry.preset_index >= 0 && p.entry.preset_index < kPresetCount)
+                ? p.entry.preset_index
+                : panel_preset_index(parent);
         req.object_name = format_string(
             "glitched_%s_%d",
-            preset_id_name(
-                static_cast<PresetId>(panel_preset_index(parent))),
+            preset_id_name(static_cast<PresetId>(used_preset)),
             p.entry_index + 1);
         req.fallback_layer = fallback > 0 ? fallback - 1 : -1;
         requests.push_back(std::move(req));
@@ -638,13 +649,18 @@ void place_entries(HWND parent, const std::vector<int>& indices,
     }
     {
         std::lock_guard<std::mutex> lock(g_state.mutex);
-        for (std::size_t i = 0; i < outcomes.size(); ++i) {
+        for (std::size_t i = 0; i < outcomes.size() && i < request_entry.size(); ++i) {
             if (outcomes[i].ok) {
                 ++placed;
-                SegmentEntry& entry =
-                    g_state.entries[static_cast<std::size_t>(request_entry[i])];
-                if (entry.status == SegmentStatus::Done) {
-                    entry.status = SegmentStatus::Placed;
+                const int idx = request_entry[i];
+                if (idx >= 0 &&
+                    idx < static_cast<int>(g_state.entries.size())) {
+                    SegmentEntry& entry =
+                        g_state.entries[static_cast<std::size_t>(idx)];
+                    if (entry.status == SegmentStatus::Done ||
+                        entry.status == SegmentStatus::NotGenerated) {
+                        entry.status = SegmentStatus::Placed;
+                    }
                 }
             } else if (first_error.empty()) {
                 first_error = outcomes[i].error;
@@ -866,6 +882,8 @@ void on_generate(HWND parent) {
             entry_copy = g_state.entries[static_cast<std::size_t>(idx)];
             g_state.entries[static_cast<std::size_t>(idx)].status =
                 SegmentStatus::Generating;
+            g_state.entries[static_cast<std::size_t>(idx)].preset_index =
+                preset_index;
         }
         const Settings settings =
             build_panel_settings(entry_copy, preset_index, strength, seed, angle,
@@ -977,12 +995,14 @@ void on_generate(HWND parent) {
                                              result.error);
             }
         };
-        ensure_tools_and_submit(std::move(job), default_tools_dir());
-        ++submitted;
+        // Increment pending_jobs BEFORE submitting: a worker finishing
+        // immediately can post kMsgJobDone before the loop continues.
         {
             std::lock_guard<std::mutex> lock(g_state.mutex);
             ++g_state.pending_jobs;
         }
+        ++submitted;
+        ensure_tools_and_submit(std::move(job), default_tools_dir());
     }
     refresh_list(parent);
     if (submitted == 0) {
@@ -1348,6 +1368,12 @@ LRESULT CALLBACK panel_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam,
             }
             g_font = nullptr;
             g_font_is_stock = false;
+            {
+                std::lock_guard<std::mutex> lock(g_state.mutex);
+                g_state.pending_jobs = 0;
+                g_state.cancelled_jobs = 0;
+                g_state.progress_entry = -1;
+            }
             if (g_hwnd == hwnd) g_hwnd = nullptr;
             return 0;
         default:

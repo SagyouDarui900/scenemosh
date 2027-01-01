@@ -79,9 +79,20 @@ bool download_file(const std::string& url,
         InternetCloseHandle(session);
         return false;
     }
+    DWORD status_code = 0;
+    DWORD status_size = sizeof(status_code);
+    if (HttpQueryInfoW(request, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER,
+                       &status_code, &status_size, nullptr) &&
+        (status_code < 200 || status_code >= 300)) {
+        log_error(logger, "download: HTTP status " + std::to_string(status_code) +
+                              " for " + url);
+        InternetCloseHandle(request);
+        InternetCloseHandle(session);
+        return false;
+    }
     std::ofstream out(dest_path, std::ios::binary | std::ios::trunc);
     if (!out) {
-        log_error(logger, "download: cannot open " + dest_path.string());
+        log_error(logger, "download: cannot open " + path_to_utf8(dest_path));
         InternetCloseHandle(request);
         InternetCloseHandle(session);
         return false;
@@ -89,19 +100,23 @@ bool download_file(const std::string& url,
     std::array<char, 65536> buf{};
     DWORD read = 0;
     bool ok = true;
-    while (InternetReadFile(request, buf.data(), static_cast<DWORD>(buf.size()), &read) &&
-           read > 0) {
+    for (;;) {
+        if (!InternetReadFile(request, buf.data(), static_cast<DWORD>(buf.size()), &read)) {
+            ok = false;
+            break;
+        }
+        if (read == 0) break;
         out.write(buf.data(), read);
         if (!out) { ok = false; break; }
     }
     InternetCloseHandle(request);
     InternetCloseHandle(session);
-    if (!ok) log_error(logger, "download: write failed for " + dest_path.string());
+    if (!ok) log_error(logger, "download: read/write failed for " + path_to_utf8(dest_path));
     return ok;
 #else
     const ProcessResult result = run_capture(
         "/usr/bin/curl",
-        {"-sL", "--fail", "-o", dest_path.string(), url},
+        {"-sL", "--fail", "-o", path_to_utf8(dest_path), url},
         std::nullopt, 600000);
     if (!result.started || result.exit_code != 0) {
         log_error(logger, "download: curl failed for " + url + ": " + result.stderr_text);
@@ -117,7 +132,7 @@ namespace {
 // (L6: a ' in the user name under AppData used to break the command
 // or allow injection).
 std::string ps_quote(const std::filesystem::path& p) {
-    std::string s = p.string();
+    std::string s = path_to_utf8(p);
     std::string out = "'";
     for (char c : s) {
         if (c == '\'') out += "''";
@@ -196,7 +211,7 @@ bool extract_ffglitch(const std::filesystem::path& zip_path,
     std::filesystem::path found_ffedit;
     for (const auto& item : std::filesystem::recursive_directory_iterator(staging, ec)) {
         if (ec) break;
-        const std::string name = item.path().filename().string();
+        const std::string name = path_to_utf8(item.path().filename());
         if (name == ffgac_name) found_ffgac = item.path();
         if (name == ffedit_name) found_ffedit = item.path();
     }
@@ -244,13 +259,19 @@ bool ensure_ffglitch(const std::filesystem::path& tool_dir, ILogger* logger) {
     std::filesystem::create_directories(tool_dir, ec);
     const std::filesystem::path zip_path = tool_dir / "ffglitch.zip";
     log_info(logger, "downloading FFglitch " + release.version + " from " + release.url);
-    if (!download_file(release.url, zip_path, logger)) return false;
+    if (!download_file(release.url, zip_path, logger)) {
+        std::filesystem::remove(zip_path, ec);
+        return false;
+    }
     if (!verify_release_archive(zip_path, release)) {
         log_error(logger, "downloaded archive failed size/SHA-256 verification");
         std::filesystem::remove(zip_path, ec);
         return false;
     }
-    if (!extract_ffglitch(zip_path, tool_dir, logger)) return false;
+    if (!extract_ffglitch(zip_path, tool_dir, logger)) {
+        std::filesystem::remove(zip_path, ec);
+        return false;
+    }
     std::filesystem::remove(zip_path, ec);
     return find_ffglitch(tool_dir).has_value();
 }

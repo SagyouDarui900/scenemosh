@@ -27,6 +27,10 @@ EncodeResult encode_source(IFrameProvider& provider,
         result.error = "no frames to encode";
         return result;
     }
+    if (settings.width <= 0 || settings.height <= 0) {
+        result.error = "invalid frame dimensions";
+        return result;
+    }
     const std::size_t frame_bytes =
         static_cast<std::size_t>(settings.width) *
         static_cast<std::size_t>(settings.height) * 4;
@@ -92,7 +96,7 @@ EncodeResult encode_source(IFrameProvider& provider,
         result.error = "ffgac produced no output";
         return result;
     }
-    log_info(logger, "encoded source: " + output_part.string());
+    log_info(logger, "encoded source: " + path_to_utf8(output_part));
     result.ok = true;
     return result;
 }
@@ -106,7 +110,7 @@ EncodeResult apply_glitch(const std::filesystem::path& src_path,
     result.output = output_part;
     std::error_code ec;
     if (!std::filesystem::is_regular_file(src_path, ec)) {
-        result.error = "source file missing: " + src_path.string();
+        result.error = "source file missing: " + path_to_utf8(src_path);
         return result;
     }
     // Write the generated script next to the output, then remove it.
@@ -115,10 +119,16 @@ EncodeResult apply_glitch(const std::filesystem::path& src_path,
     {
         std::ofstream script(script_path, std::ios::binary | std::ios::trunc);
         if (!script) {
-            result.error = "cannot write script file: " + script_path.string();
+            result.error = "cannot write script file: " + path_to_utf8(script_path);
             return result;
         }
         script << generate_preset_js(settings);
+        script.flush();
+        if (!script) {
+            std::filesystem::remove(script_path, ec);
+            result.error = "failed to write script file: " + path_to_utf8(script_path);
+            return result;
+        }
     }
     const std::vector<std::string> args = build_ffedit_args(
         preset_feature(settings.preset), script_path, src_path, output_part);
@@ -147,7 +157,7 @@ EncodeResult apply_glitch(const std::filesystem::path& src_path,
         result.error = "ffedit produced no output";
         return result;
     }
-    log_info(logger, "applied glitch: " + output_part.string());
+    log_info(logger, "applied glitch: " + path_to_utf8(output_part));
     result.ok = true;
     return result;
 }

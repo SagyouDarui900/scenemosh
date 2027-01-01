@@ -133,14 +133,16 @@ struct ClearCacheResult {
     std::size_t kept = 0; // placed files that were not deleted (M7)
     bool busy = false;
 };
-ClearCacheResult clear_all_cache();
+ClearCacheResult clear_all_cache(const std::filesystem::path& extra_dir = {});
 
 // Detect the FFglitch tool versions once per session when they are
 // still "unknown" (H2): after reopening a project, the tools on disk
 // are found and their versions stored, so the cache file names the
 // render thread rebuilds match the ones generation wrote. Runs at
 // most once; a later call returns immediately.
-void refresh_tool_versions_once();
+// When async is true (e.g. from the render thread), detection runs in
+// a background thread so rendering is never blocked.
+void refresh_tool_versions_once(bool async = false);
 
 // Placed-file registry (H3-b): every file the panel places on the
 // timeline is appended to <app data>\scenemosh\placed_files.txt.

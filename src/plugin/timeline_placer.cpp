@@ -48,8 +48,8 @@ std::string manual_steps(const std::filesystem::path& file, int start_frame,
         "placement failed for %s (start frame %d, %d frame(s)). "
         "The file was kept. Place it by hand: add a media object "
         "from the file at frame %d with length %d.",
-        file.string().c_str(), start_frame, frame_count, start_frame,
-        frame_count);
+        wide_to_utf8(file.wstring()).c_str(), start_frame, frame_count,
+        start_frame, frame_count);
 }
 
 struct PlaceParam {
@@ -79,16 +79,19 @@ PlaceOutcome place_media_file(EDIT_SECTION* edit, const PlaceRequest& req) {
     std::error_code ec;
     if (!std::filesystem::exists(req.file, ec)) {
         outcome.error = format_string("file to place does not exist: %s",
-                                      req.file.string().c_str());
+                                      wide_to_utf8(req.file.wstring()).c_str());
         return outcome;
     }
     const int start = req.start_frame;
     const int end = req.start_frame + req.frame_count - 1;
 
-    // 1. First free layer above the source layer (smaller number).
+    // AviUtl2 renders higher layer numbers (below) in front of lower
+    // layer numbers (above). Search below first so the glitched clip
+    // is not hidden behind the source clip.
     int layer = -1;
-    const int min_above = (std::max)(0, req.source_layer - kMaxLayersAbove);
-    for (int l = req.source_layer - 1; l >= min_above; --l) {
+    // 1. First free layer below the source layer (larger number).
+    for (int l = req.source_layer + 1;
+         l <= req.source_layer + kMaxLayersBelow; ++l) {
         if (layer_is_free(edit, l, start, end)) {
             layer = l;
             break;
@@ -99,10 +102,10 @@ PlaceOutcome place_media_file(EDIT_SECTION* edit, const PlaceRequest& req) {
         layer_is_free(edit, req.fallback_layer, start, end)) {
         layer = req.fallback_layer;
     }
-    // 3. First free layer below the source layer.
+    // 3. First free layer above the source layer (smaller number).
     if (layer < 0) {
-        for (int l = req.source_layer + 1;
-             l <= req.source_layer + kMaxLayersBelow; ++l) {
+        const int min_above = (std::max)(0, req.source_layer - kMaxLayersAbove);
+        for (int l = req.source_layer - 1; l >= min_above; --l) {
             if (layer_is_free(edit, l, start, end)) {
                 layer = l;
                 break;
@@ -133,8 +136,8 @@ PlaceOutcome place_media_file(EDIT_SECTION* edit, const PlaceRequest& req) {
     outcome.layer = layer;
     log_info(&sdk_logger(),
              format_string("placed %s on layer %d at frame %d (%d frame(s))",
-                           req.file.filename().string().c_str(), layer + 1,
-                           start, req.frame_count));
+                           wide_to_utf8(req.file.filename().wstring()).c_str(),
+                           layer + 1, start, req.frame_count));
     return outcome;
 }
 

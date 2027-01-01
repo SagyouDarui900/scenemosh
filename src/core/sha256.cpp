@@ -152,18 +152,11 @@ std::string sha256_hex(std::string_view text) {
 std::string sha256_file_hex(const std::filesystem::path& path) {
     std::ifstream in(path, std::ios::binary);
     if (!in) return {};
-#ifdef _WIN32
-    // Stream through BCrypt via the buffer path.
+    // Read file content in memory (the release archive here is ~40 MB).
     std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)),
                                     std::istreambuf_iterator<char>());
+    if (in.bad()) return {};
     return sha256_hex(bytes);
-#else
-    // Stream block by block through the portable implementation by
-    // hashing the whole file content in memory (files here are ~40 MB).
-    std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)),
-                                    std::istreambuf_iterator<char>());
-    return sha256_hex(bytes);
-#endif
 }
 
 } // namespace hybrid

@@ -77,6 +77,8 @@ Interval media_object_interval(const OBJECT_INFO& object);
 // between a cache frame index and the object's local frame when the
 // cache is played back.
 std::int64_t media_before_frames();
+// Actual lead-in frames after clamping the interval start to 0.
+std::int64_t media_actual_before_frames(const OBJECT_INFO& object);
 
 // Build a uid for an effect instance. Used when the persisted data
 // has no uid yet; the session-only fallback is "ffglitch-<effect id>".

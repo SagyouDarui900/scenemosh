@@ -21,7 +21,7 @@ namespace hybrid {
 
 bool can_replace(const std::filesystem::path& path) noexcept {
     std::error_code ec;
-    if (!std::filesystem::exists(path, ec)) return true;
+    if (!std::filesystem::exists(path, ec)) return !ec;
 #ifdef _WIN32
     HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);

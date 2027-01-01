@@ -130,7 +130,7 @@ bool preset_supports_angle(PresetId preset) noexcept {
 namespace {
 
 bool uid_is_safe(const std::string& uid) {
-    if (uid.empty()) return false;
+    if (uid.empty() || uid.size() > 128) return false;
     for (char c : uid) {
         const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                         (c >= '0' && c <= '9') || c == '-' || c == '_';
@@ -166,11 +166,15 @@ std::vector<std::string> Settings::validate() const {
     if (interval.empty()) errors.emplace_back("interval is empty");
     if (width < 1 || width > kMaxFrameDimension ||
         height < 1 || height > kMaxFrameDimension) {
-        errors.emplace_back("width/height must be 1..16384");
+        errors.emplace_back("width/height must be 1.." +
+                            std::to_string(kMaxFrameDimension));
     }
     if (fps_num < 1 || fps_den < 1) errors.emplace_back("fps numerator/denominator must be >= 1");
     if (strength < 0 || strength > 100) errors.emplace_back("strength must be 0..100");
     if (crf < 0 || crf > 51) errors.emplace_back("crf must be 0..51");
+    if (!ffmpeg_preset.empty() && ffmpeg_preset.front() == '-') {
+        errors.emplace_back("ffmpeg_preset must not start with '-'");
+    }
     return errors;
 }
 

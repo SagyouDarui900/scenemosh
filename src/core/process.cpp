@@ -6,7 +6,9 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
+#include <mutex>
 #include <thread>
 
 #ifdef _WIN32
@@ -118,6 +120,8 @@ private:
     HANDLE handle_;
 };
 
+constexpr std::size_t kMaxCapturedBytes = 16u * 1024u * 1024u;
+
 void drain_pipe(HANDLE read_end, std::string& out) {
     std::array<char, 8192> buf{};
     for (;;) {
@@ -126,7 +130,10 @@ void drain_pipe(HANDLE read_end, std::string& out) {
             n == 0) {
             break;
         }
-        out.append(buf.data(), n);
+        if (out.size() < kMaxCapturedBytes) {
+            const std::size_t remain = kMaxCapturedBytes - out.size();
+            out.append(buf.data(), std::min<std::size_t>(n, remain));
+        }
     }
 }
 
@@ -191,21 +198,47 @@ ProcessResult run_windows(const std::filesystem::path& executable,
     std::thread out_thread(drain_pipe, stdout_read, std::ref(result.stdout_text));
     std::thread err_thread(drain_pipe, stderr_read, std::ref(result.stderr_text));
 
+    // Start the timeout watchdog BEFORE writer(sink) so a child that
+    // never reads stdin cannot hang indefinitely.
+    std::atomic<bool> timed_out_flag{false};
+    std::mutex watch_mutex;
+    std::condition_variable watch_cv;
+    bool process_done = false;
+    std::thread watch_thread;
+    if (timeout_ms >= 0) {
+        const auto deadline =
+            std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(timeout_ms);
+        watch_thread = std::thread([&]() {
+            std::unique_lock<std::mutex> lock(watch_mutex);
+            if (!watch_cv.wait_until(lock, deadline,
+                                     [&] { return process_done; })) {
+                timed_out_flag.store(true);
+                TerminateProcess(pi.hProcess, 1);
+            }
+        });
+    }
+
     WinStdinSink sink(stdin_write);
     const bool writer_ok = writer ? writer(sink) : true;
     CloseHandle(stdin_write);
 
-    const DWORD wait_ms = timeout_ms < 0 ? INFINITE : static_cast<DWORD>(timeout_ms);
-    const DWORD waited = WaitForSingleObject(pi.hProcess, wait_ms);
-    if (waited == WAIT_TIMEOUT) {
-        TerminateProcess(pi.hProcess, 1);
-        result.timed_out = true;
-        result.error = "process timed out";
-        WaitForSingleObject(pi.hProcess, INFINITE);
-    } else if (!writer_ok) {
+    if (!writer_ok && !timed_out_flag.load()) {
         TerminateProcess(pi.hProcess, 1);
         result.error = "stdin writer failed";
-        WaitForSingleObject(pi.hProcess, INFINITE);
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    if (watch_thread.joinable()) {
+        {
+            std::lock_guard<std::mutex> lock(watch_mutex);
+            process_done = true;
+        }
+        watch_cv.notify_all();
+        watch_thread.join();
+    }
+    if (timed_out_flag.load()) {
+        result.timed_out = true;
+        result.error = "process timed out";
     }
     DWORD code = 0;
     GetExitCodeProcess(pi.hProcess, &code);
@@ -229,7 +262,11 @@ public:
         std::size_t left = bytes.size();
         while (left > 0) {
             const ssize_t n = ::write(fd_, p, left);
-            if (n <= 0) return false;
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (n == 0) return false;
             p += static_cast<std::size_t>(n);
             left -= static_cast<std::size_t>(n);
         }
@@ -240,12 +277,21 @@ private:
     int fd_;
 };
 
+constexpr std::size_t kMaxCapturedBytes = 16u * 1024u * 1024u;
+
 void drain_fd(int fd, std::string& out) {
     std::array<char, 8192> buf{};
     for (;;) {
         const ssize_t n = ::read(fd, buf.data(), buf.size());
-        if (n <= 0) break;
-        out.append(buf.data(), static_cast<std::size_t>(n));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        if (out.size() < kMaxCapturedBytes) {
+            const std::size_t remain = kMaxCapturedBytes - out.size();
+            out.append(buf.data(), std::min<std::size_t>(static_cast<std::size_t>(n), remain));
+        }
     }
 }
 
@@ -258,8 +304,16 @@ ProcessResult run_posix(const std::filesystem::path& executable,
     int stdout_pipe[2] = {-1, -1};
     int stderr_pipe[2] = {-1, -1};
     int err_pipe[2] = {-1, -1}; // reports exec failure (CLOEXEC)
+    auto close_pair = [](int (&p)[2]) {
+        if (p[0] >= 0) { close(p[0]); p[0] = -1; }
+        if (p[1] >= 0) { close(p[1]); p[1] = -1; }
+    };
     if (pipe(stdin_pipe) != 0 || pipe(stdout_pipe) != 0 || pipe(stderr_pipe) != 0 ||
         pipe(err_pipe) != 0) {
+        close_pair(stdin_pipe);
+        close_pair(stdout_pipe);
+        close_pair(stderr_pipe);
+        close_pair(err_pipe);
         result.error = "failed to create pipes";
         return result;
     }
@@ -267,6 +321,10 @@ ProcessResult run_posix(const std::filesystem::path& executable,
 
     const pid_t pid = fork();
     if (pid < 0) {
+        close_pair(stdin_pipe);
+        close_pair(stdout_pipe);
+        close_pair(stderr_pipe);
+        close_pair(err_pipe);
         result.error = "fork failed";
         return result;
     }
@@ -284,7 +342,7 @@ ProcessResult run_posix(const std::filesystem::path& executable,
         argv.push_back(executable.c_str());
         for (const std::string& a : args) argv.push_back(a.c_str());
         argv.push_back(nullptr);
-        execv(executable.c_str(), const_cast<char* const*>(argv.data()));
+        execvp(executable.c_str(), const_cast<char* const*>(argv.data()));
         const int saved_errno = errno;
         const ssize_t ignored =
             ::write(err_pipe[1], &saved_errno, sizeof(saved_errno));
@@ -323,25 +381,45 @@ ProcessResult run_posix(const std::filesystem::path& executable,
     std::thread out_thread(drain_fd, stdout_pipe[0], std::ref(result.stdout_text));
     std::thread err_thread(drain_fd, stderr_pipe[0], std::ref(result.stderr_text));
 
+    // Start the timeout watchdog BEFORE writer(sink) so a child that
+    // never reads stdin cannot hang indefinitely.
+    std::atomic<bool> timed_out_flag{false};
+    std::mutex watch_mutex;
+    std::condition_variable watch_cv;
+    bool process_done = false;
+    std::thread watch_thread;
+    if (timeout_ms >= 0) {
+        const auto deadline =
+            std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(timeout_ms);
+        watch_thread = std::thread([&]() {
+            std::unique_lock<std::mutex> lock(watch_mutex);
+            if (!watch_cv.wait_until(lock, deadline,
+                                     [&] { return process_done; })) {
+                timed_out_flag.store(true);
+                kill(pid, SIGKILL);
+            }
+        });
+    }
+
     PosixStdinSink sink(stdin_pipe[1]);
     const bool writer_ok = writer ? writer(sink) : true;
     close(stdin_pipe[1]);
 
-    // Wait with optional timeout.
     int status = 0;
-    bool finished = false;
-    const auto deadline = timeout_ms < 0
-        ? std::chrono::steady_clock::time_point::max()
-        : std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    while (std::chrono::steady_clock::now() < deadline) {
-        const pid_t w = waitpid(pid, &status, WNOHANG);
-        if (w == pid) { finished = true; break; }
-        if (w < 0) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    if (!finished) {
+    if (!writer_ok && !timed_out_flag.load()) {
         kill(pid, SIGKILL);
-        waitpid(pid, &status, 0);
+    }
+    waitpid(pid, &status, 0);
+    if (watch_thread.joinable()) {
+        {
+            std::lock_guard<std::mutex> lock(watch_mutex);
+            process_done = true;
+        }
+        watch_cv.notify_all();
+        watch_thread.join();
+    }
+    if (timed_out_flag.load()) {
         result.timed_out = true;
         result.error = "process timed out";
     } else if (!writer_ok) {

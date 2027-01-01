@@ -27,6 +27,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -78,12 +79,15 @@ MarkerCache<PIXEL_RGBA>& marker_cache() {
 }
 
 struct GlitchLookupCache {
+    struct Entry {
+        Settings settings;
+        std::string ffgac_version;
+        std::string ffedit_version;
+        std::filesystem::path path;
+    };
+    static constexpr std::size_t kMaxEntries = 32;
     std::mutex mutex;
-    bool valid = false;
-    Settings settings;
-    std::string ffgac_version;
-    std::string ffedit_version;
-    std::filesystem::path path;
+    std::vector<Entry> entries;
 };
 
 GlitchLookupCache& glitch_lookup_cache() {
@@ -126,7 +130,7 @@ Settings render_settings(const SCENE_INFO& scene, const OBJECT_INFO& object,
     s.fps_num = scene.rate;
     s.fps_den = scene.scale;
     s.interval = media_object_interval(object);
-    const std::int64_t before = media_before_frames();
+    const std::int64_t before = media_actual_before_frames(object);
     s.cut_offset = (before > 0) ? before : -1;
     s.normalize();
     return s;
@@ -146,14 +150,14 @@ bool same_lookup_key(const Settings& a, const Settings& b) {
            a.cut_offset == b.cut_offset;
 }
 
-// First finished glitch cache file for these settings, generations
+// Newest finished glitch cache file for these settings, generations
 // 0..7. Empty when nothing was generated yet.
 std::filesystem::path find_glitch_file(const Settings& settings) {
     // H2: after reopening a project the tool versions are still
     // "unknown" until the first generation, but the hashes were
-    // written with the detected versions. Detect once (at most once
-    // per session) so the lookup matches.
-    refresh_tool_versions_once();
+    // written with the detected versions. Detect asynchronously once
+    // per session so the render thread is never blocked.
+    refresh_tool_versions_once(/*async=*/true);
     Context& ctx = context();
     std::string ffgac_version;
     std::string ffedit_version;
@@ -166,20 +170,23 @@ std::filesystem::path find_glitch_file(const Settings& settings) {
     GlitchLookupCache& cache = glitch_lookup_cache();
     {
         std::lock_guard<std::mutex> lock(cache.mutex);
-        if (cache.valid && cache.ffgac_version == ffgac_version &&
-            cache.ffedit_version == ffedit_version &&
-            same_lookup_key(cache.settings, settings)) {
-            std::error_code ec;
-            if (std::filesystem::exists(cache.path, ec)) {
-                return cache.path;
+        for (auto it = cache.entries.begin(); it != cache.entries.end(); ++it) {
+            if (it->ffgac_version == ffgac_version &&
+                it->ffedit_version == ffedit_version &&
+                same_lookup_key(it->settings, settings)) {
+                std::error_code ec;
+                if (std::filesystem::exists(it->path, ec)) {
+                    return it->path;
+                }
+                cache.entries.erase(it);
+                break;
             }
-            cache.valid = false;
         }
     }
 
     const std::string src_hash = compute_src_hash(settings, ffgac_version);
     CacheIndex index(settings.cache_dir);
-    for (int gen = 0; gen < kMaxGeneration; ++gen) {
+    for (int gen = kMaxGeneration - 1; gen >= 0; --gen) {
         // The generation is part of the file name; recompute per gen.
         const std::string hash =
             compute_glitch_hash(settings, ffedit_version, gen);
@@ -188,11 +195,11 @@ std::filesystem::path find_glitch_file(const Settings& settings) {
         std::error_code ec;
         if (std::filesystem::exists(p, ec)) {
             std::lock_guard<std::mutex> lock(cache.mutex);
-            cache.valid = true;
-            cache.settings = settings;
-            cache.ffgac_version = ffgac_version;
-            cache.ffedit_version = ffedit_version;
-            cache.path = p;
+            if (cache.entries.size() >= GlitchLookupCache::kMaxEntries) {
+                cache.entries.erase(cache.entries.begin());
+            }
+            cache.entries.push_back(
+                {settings, ffgac_version, ffedit_version, p});
             return p;
         }
     }
@@ -265,10 +272,10 @@ bool apply_cache_frame(FILTER_PROC_VIDEO* video,
         const auto* src = static_cast<const std::uint8_t*>(image.buffer);
         for (int y = 0; y < height; ++y) {
             const std::uint8_t* row = src + static_cast<std::size_t>(y) * image.pitch;
-            for (int x = 0; x + 1 < width; x += 2) {
+            for (int x = 0; x < width; x += 2) {
                 int y0 = row[x * 2 + 0];
                 int u  = row[x * 2 + 1] - 128;
-                int y1 = row[x * 2 + 2];
+                int y1 = (x + 1 < width) ? row[x * 2 + 2] : y0;
                 int v  = row[x * 2 + 3] - 128;
                 auto yuv2rgb = [](int Y, int U, int V) -> PIXEL_RGBA {
                     PIXEL_RGBA p{};
@@ -324,8 +331,7 @@ void clear_render_caches() {
     {
         GlitchLookupCache& cache = glitch_lookup_cache();
         std::lock_guard<std::mutex> lock(cache.mutex);
-        cache.valid = false;
-        cache.path.clear();
+        cache.entries.clear();
     }
     marker_cache().clear();
 }
@@ -410,7 +416,8 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
                                                      settings.angle, settings.strength));
         }
     } else {
-        const int cache_frame = object.frame + static_cast<int>(media_before_frames());
+        const int cache_frame =
+            object.frame + static_cast<int>(media_actual_before_frames(object));
         if (apply_cache_frame(video, glitch_file, cache_frame)) {
             return true;
         }

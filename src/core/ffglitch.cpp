@@ -40,7 +40,7 @@ std::vector<std::string> build_ffgac_args(int width, int height,
         "-sc_threshold", "max",
         "-mpv_flags", "+forcemv+nopimb",
         "-bf", "0",
-        "-y", output.string(),
+        "-y", path_to_utf8(output),
     };
 }
 
@@ -49,19 +49,18 @@ std::vector<std::string> build_ffedit_args(const std::string& feature,
                                            const std::filesystem::path& input,
                                            const std::filesystem::path& output) {
     return {
-        "-i", input.string(),
+        "-i", path_to_utf8(input),
         "-f", feature,
-        "-s", script.string(),
-        "-o", output.string(),
+        "-s", path_to_utf8(script),
+        "-o", path_to_utf8(output),
         "-y",
     };
 }
 
 std::optional<std::string> parse_tool_version(const std::string& banner_text) {
-    // Look for "ffglitch-X.Y.Z" first, then for "version X.Y.Z".
-    const std::string marker = "ffglitch-";
-    std::size_t pos = banner_text.find(marker);
-    if (pos != std::string::npos) {
+    auto extract_after = [&](const std::string& marker) -> std::optional<std::string> {
+        const std::size_t pos = banner_text.find(marker);
+        if (pos == std::string::npos) return std::nullopt;
         const std::size_t start = pos + marker.size();
         std::size_t end = start;
         while (end < banner_text.size() &&
@@ -69,21 +68,12 @@ std::optional<std::string> parse_tool_version(const std::string& banner_text) {
                 banner_text[end] == '.')) {
             ++end;
         }
+        while (end > start && banner_text[end - 1] == '.') --end;
         if (end > start) return banner_text.substr(start, end - start);
-    }
-    const std::string vmarker = "version ";
-    pos = banner_text.find(vmarker);
-    if (pos != std::string::npos) {
-        const std::size_t start = pos + vmarker.size();
-        std::size_t end = start;
-        while (end < banner_text.size() &&
-               (std::isdigit(static_cast<unsigned char>(banner_text[end])) ||
-                banner_text[end] == '.')) {
-            ++end;
-        }
-        if (end > start) return banner_text.substr(start, end - start);
-    }
-    return std::nullopt;
+        return std::nullopt;
+    };
+    if (auto v = extract_after("ffglitch-")) return v;
+    return extract_after("version ");
 }
 
 std::optional<std::string> detect_tool_version(const std::filesystem::path& exe) {
