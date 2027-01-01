@@ -179,6 +179,10 @@ cmake --build build --config Release
 - **FFmpeg**: H.264 MP4 書き出しに使用する外部ツールです（GPL / LGPL、外部プロセスとして実行します）。
 - **doctest**: 単体テストに使用しています（MIT License）。
 
+## 参考にしたプロジェクト
+
+- **[utl2glitch](https://github.com/neon-uriel/utl2glitch)** (neon-uriel): 本プラグインの設計・構成やUIのアイデアを考える上で参考にさせていただきました。
+
 ## ライセンス
 
 本プラグイン本体のソースコードは MIT License の下で公開されています（Copyright (c) 2026 🈂️行）。詳細は [LICENSE](LICENSE) を参照してください。
