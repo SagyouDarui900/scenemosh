@@ -176,7 +176,7 @@ bool extract_with_unzip(const std::filesystem::path& zip_path,
 #else
     const ProcessResult result = run_capture(
         "/usr/bin/unzip",
-        {"-o", "-q", zip_path.string(), "-d", dest_dir.string()},
+        {"-o", "-q", path_to_utf8(zip_path), "-d", path_to_utf8(dest_dir)},
         std::nullopt, 600000);
     if (!result.started || result.exit_code != 0) {
         log_error(logger, "extract: unzip failed: " + result.stderr_text);

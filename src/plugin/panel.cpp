@@ -1243,7 +1243,7 @@ void build_controls(HWND hwnd) {
                  S(100), S(16), 0);
     make_control(hwnd, L"EDIT", L"0", ES_NUMBER | ES_AUTOHSCROLL | WS_BORDER,
                  S(128), S(284), S(52), S(22), kIdFallbackEdit);
-    make_control(hwnd, L"STATIC", L"0=自動：上の空きレイヤーへ", 0, S(188),
+    make_control(hwnd, L"STATIC", L"0=自動：下の空きレイヤーへ", 0, S(188),
                  S(286), S(200), S(16), 0);
     make_control(hwnd, L"BUTTON", L"MP4書き出し",
                  BS_AUTOCHECKBOX | WS_TABSTOP, S(24), S(312), S(132), S(20),

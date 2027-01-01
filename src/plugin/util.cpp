@@ -5,6 +5,7 @@
 #include <windows.h>
 
 #include <cstdarg>
+#include <cstdio>
 #include <vector>
 
 namespace hybrid::plugin {
@@ -62,7 +63,10 @@ std::wstring format_wstring(const wchar_t* format, ...) {
         return {};
     }
     std::wstring out(static_cast<std::size_t>(needed), L'\0');
-    std::vswprintf(out.data(), out.size() + 1, format, args_copy);
+    // Use _vsnwprintf (MS CRT) to match _vscwprintf so %s always means
+    // const wchar_t* on both MSVC and MinGW (MinGW's std::vswprintf
+    // treats %s as const char*, garbling wide strings into e.g. "*gu").
+    _vsnwprintf(out.data(), out.size() + 1, format, args_copy);
     va_end(args_copy);
     return out;
 }
