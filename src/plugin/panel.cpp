@@ -93,6 +93,9 @@ constexpr int kIdSummaryLabel = 123;
 constexpr int kIdAngleLabel = 124;
 constexpr int kIdAngleEdit = 125;
 constexpr int kIdRefModeCombo = 126;
+constexpr int kIdStrengthLabel = 127;
+constexpr int kIdSeedLabel = 128;
+constexpr int kIdPresetHintLabel = 129;
 
 // Posted by a job's finished callback (worker thread) when one panel
 // job ends. wParam = entry index, lParam = 1 when ok, 0 on failure.
@@ -469,16 +472,39 @@ int panel_preset_index(HWND parent) {
     return static_cast<int>(sel);
 }
 
-void update_angle_control_visibility(HWND parent) {
+void update_preset_param_controls(HWND parent) {
     const int pidx = panel_preset_index(parent);
     PresetId preset = PresetId::Amplify;
-    if (preset_from_index(pidx, preset)) {
-        const bool show = preset_supports_angle(preset);
-        const int cmd = show ? SW_SHOW : SW_HIDE;
-        HWND lbl = GetDlgItem(parent, kIdAngleLabel);
-        HWND edt = GetDlgItem(parent, kIdAngleEdit);
-        if (lbl != nullptr) ShowWindow(lbl, cmd);
-        if (edt != nullptr) ShowWindow(edt, cmd);
+    if (!preset_from_index(pidx, preset)) return;
+
+    const bool use_strength = preset_supports_strength(preset);
+    const bool use_seed = preset_supports_seed(preset);
+    const bool use_angle = preset_supports_angle(preset);
+
+    auto set_visible = [&](int id, bool show) {
+        HWND ctrl = GetDlgItem(parent, id);
+        if (ctrl != nullptr) ShowWindow(ctrl, show ? SW_SHOW : SW_HIDE);
+    };
+    set_visible(kIdStrengthLabel, use_strength);
+    set_visible(kIdStrengthEdit, use_strength);
+    set_visible(kIdSeedLabel, use_seed);
+    set_visible(kIdSeedEdit, use_seed);
+    set_visible(kIdAngleLabel, use_angle);
+    set_visible(kIdAngleEdit, use_angle);
+
+    HWND hint = GetDlgItem(parent, kIdPresetHintLabel);
+    if (hint != nullptr) {
+        std::wstring items;
+        auto append = [&](const wchar_t* name) {
+            if (!items.empty()) items += L" / ";
+            items += name;
+        };
+        if (use_strength) append(L"強度");
+        if (use_seed) append(L"seed");
+        if (use_angle) append(L"角度");
+        if (items.empty()) items = L"なし（固定動作）";
+        const std::wstring text = L"有効な項目：" + items;
+        SetWindowTextW(hint, text.c_str());
     }
 }
 
@@ -1227,10 +1253,12 @@ void build_controls(HWND hwnd) {
                              static_cast<PresetId>(i))).c_str()));
     }
     SendMessageW(combo, CB_SETCURSEL, 0, 0);
-    make_control(hwnd, L"STATIC", L"強度", 0, S(24), S(206), S(36), S(16), 0);
+    make_control(hwnd, L"STATIC", L"強度", 0, S(24), S(206), S(36), S(16),
+                 kIdStrengthLabel);
     make_control(hwnd, L"EDIT", L"50", ES_NUMBER | ES_AUTOHSCROLL | WS_BORDER,
                  S(64), S(204), S(52), S(22), kIdStrengthEdit);
-    make_control(hwnd, L"STATIC", L"seed", 0, S(126), S(206), S(36), S(16), 0);
+    make_control(hwnd, L"STATIC", L"seed", 0, S(126), S(206), S(36), S(16),
+                 kIdSeedLabel);
     make_control(hwnd, L"EDIT", L"0", ES_NUMBER | ES_AUTOHSCROLL | WS_BORDER,
                  S(166), S(204), S(56), S(22), kIdSeedEdit);
     make_control(hwnd, L"STATIC", L"角度(°)", 0, S(234), S(206), S(52), S(16),
@@ -1238,8 +1266,8 @@ void build_controls(HWND hwnd) {
     make_control(hwnd, L"EDIT", L"0", ES_NUMBER | ES_AUTOHSCROLL | WS_BORDER,
                  S(290), S(204), S(56), S(22), kIdAngleEdit);
     make_control(hwnd, L"STATIC",
-                 L"プリセットにより強度・seed・角度の有効/無効が異なります。",
-                 0, S(24), S(230), S(372), S(16), 0);
+                 L"有効な項目：強度",
+                 0, S(24), S(230), S(372), S(16), kIdPresetHintLabel);
 
     // 3. 配置と出力
     make_control(hwnd, L"BUTTON", L"3. 配置と出力", BS_GROUPBOX, S(12),
@@ -1308,7 +1336,7 @@ void build_controls(HWND hwnd) {
     make_control(hwnd, L"EDIT", L"対象レイヤーを指定して [1. カット点を検出] を押してください。",
                  ES_MULTILINE | ES_READONLY | WS_VSCROLL | WS_BORDER,
                  S(12), S(648), S(396), S(46), kIdStatusEdit);
-    update_angle_control_visibility(hwnd);
+    update_preset_param_controls(hwnd);
 }
 
 LRESULT CALLBACK panel_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam,
@@ -1330,7 +1358,7 @@ LRESULT CALLBACK panel_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam,
                 return 0;
             }
             if (id == kIdPresetCombo && code == CBN_SELCHANGE) {
-                update_angle_control_visibility(hwnd);
+                update_preset_param_controls(hwnd);
                 return 0;
             }
             if (code == BN_CLICKED) {

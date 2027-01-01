@@ -69,6 +69,10 @@ bool preset_from_index(int index, PresetId& out) noexcept;
 const char* preset_feature(PresetId preset) noexcept;
 // Whether this preset supports a directional angle (0..360 deg).
 bool preset_supports_angle(PresetId preset) noexcept;
+// Whether this preset uses the random seed parameter.
+bool preset_supports_seed(PresetId preset) noexcept;
+// Whether this preset uses the strength parameter (0..100).
+bool preset_supports_strength(PresetId preset) noexcept;
 
 // Inclusive frame interval [start_frame, end_frame].
 struct Interval {

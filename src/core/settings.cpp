@@ -127,6 +127,27 @@ bool preset_supports_angle(PresetId preset) noexcept {
     }
 }
 
+bool preset_supports_seed(PresetId preset) noexcept {
+    switch (preset) {
+    case PresetId::Random:
+    case PresetId::Mirror:
+    case PresetId::Shuffle:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool preset_supports_strength(PresetId preset) noexcept {
+    switch (preset) {
+    case PresetId::Buffer:
+    case PresetId::Smear:
+        return false;
+    default:
+        return true;
+    }
+}
+
 namespace {
 
 bool uid_is_safe(const std::string& uid) {
